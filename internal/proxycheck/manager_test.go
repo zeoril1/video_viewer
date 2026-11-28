@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -275,5 +276,133 @@ func TestDiscoveryRotatesBeyondFirstFailedCandidateBatch(t *testing.T) {
 	})
 	if count != 300 {
 		t.Fatalf("second discovery batch %d", count)
+	}
+}
+
+func TestRefreshLatencyLimitIncludesBoundaryAndZeroAllowsAll(t *testing.T) {
+	for _, limit := range []int{1000, 0} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			m := testManager(t)
+			m.status.Config.MaxLatencyMS = limit
+			m.status.Config.Static = []string{"http://8.8.8.8:999", "http://8.8.8.8:1000", "http://8.8.8.8:1001"}
+			m.check = func(_ context.Context, address string) (int64, error) {
+				switch address {
+				case "http://8.8.8.8:999":
+					return 999, nil
+				case "http://8.8.8.8:1000":
+					return 1000, nil
+				default:
+					return 1001, nil
+				}
+			}
+			m.Refresh()
+			awaitRefresh(t, m)
+			status := m.Status()
+			want := 2
+			if limit == 0 {
+				want = 3
+			}
+			if status.Candidates != 3 || status.Available != want || len(status.Items) != want {
+				t.Fatalf("unexpected filtered pool for limit %d: %#v", limit, status)
+			}
+			if status.Items[1].LatencyMS != 1000 {
+				t.Fatal("proxy exactly at the latency limit was excluded")
+			}
+			m.mu.Lock()
+			_, slowStored := m.items["http://8.8.8.8:1001"]
+			m.mu.Unlock()
+			if slowStored != (limit == 0) {
+				t.Fatal("refresh retained a proxy above the configured threshold")
+			}
+		})
+	}
+}
+
+func TestLatencyLimitRejectsAlreadyCachedRoutesBeforeAnyDial(t *testing.T) {
+	m := testManager(t)
+	address := "http://8.8.8.8:8080"
+	m.items[address] = Item{Address: address, LatencyMS: 1500, CheckedAt: time.Now()}
+	if _, err := m.transport(address); err != nil {
+		t.Fatal("zero-valued Config must remain unlimited", err)
+	}
+	m.mu.Lock()
+	m.status.Config.MaxLatencyMS = 1000
+	m.mu.Unlock()
+	var dials atomic.Int32
+	m.dial = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("unexpected network use")
+	}
+	if status := m.Status(); status.Available != 0 || len(status.Items) != 0 {
+		t.Fatalf("cached slow proxy remained visible: %#v", status)
+	}
+	if _, err := m.transport(address); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("cached HTTP transport bypassed the latency threshold", err)
+	}
+	request, _ := http.NewRequest(http.MethodGet, "https://example.com/file.torrent", nil)
+	if _, err := m.RoundTrip(request); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("slow cached proxy was used for HTTP", err)
+	}
+	if connection, err := m.DialContext(context.Background(), "tcp", "example.com:443"); !errors.Is(err, ErrUnavailable) {
+		if connection != nil {
+			connection.Close()
+		}
+		t.Fatal("slow cached proxy was used for CONNECT", err)
+	}
+	if dials.Load() != 0 {
+		t.Fatal("slow cached route reached the network")
+	}
+}
+
+func TestLatencyReconfigurationRejectsLateOldGenerationAndRechecks(t *testing.T) {
+	m := testManager(t)
+	address := "http://8.8.8.8:8080"
+	m.status.Config.Static = []string{address}
+	oldEntered, releaseOld := make(chan struct{}), make(chan struct{})
+	newEntered, releaseNew := make(chan struct{}), make(chan struct{})
+	var oldOnce, newOnce sync.Once
+	t.Cleanup(func() { oldOnce.Do(func() { close(releaseOld) }); newOnce.Do(func() { close(releaseNew) }) })
+	var checks atomic.Int32
+	m.check = func(ctx context.Context, _ string) (int64, error) {
+		if checks.Add(1) == 1 {
+			close(oldEntered)
+			<-releaseOld // Simulate an old probe that completes despite cancellation.
+			return 800, nil
+		}
+		close(newEntered)
+		select {
+		case <-releaseNew:
+		case <-ctx.Done():
+		}
+		return 800, nil
+	}
+	m.Refresh()
+	select {
+	case <-oldEntered:
+	case <-time.After(time.Second):
+		t.Fatal("old generation did not start")
+	}
+	if _, err := m.Replace(Config{Enabled: true, Static: []string{address}, MaxLatencyMS: 500}); err != nil {
+		t.Fatal(err)
+	}
+	if status := m.Status(); status.Config.MaxLatencyMS != 500 || status.Available != 0 {
+		t.Fatalf("new threshold was not applied immediately: %#v", status)
+	}
+	oldOnce.Do(func() { close(releaseOld) })
+	select {
+	case <-newEntered:
+	case <-time.After(time.Second):
+		t.Fatal("new generation was not rechecked")
+	}
+	m.mu.Lock()
+	stored := len(m.items)
+	m.mu.Unlock()
+	if stored != 0 {
+		t.Fatal("late old generation reintroduced its formerly allowed proxy")
+	}
+	newOnce.Do(func() { close(releaseNew) })
+	awaitRefresh(t, m)
+	if status := m.Status(); status.Available != 0 || len(status.Items) != 0 || status.Config.MaxLatencyMS != 500 || checks.Load() != 2 {
+		t.Fatalf("new refresh ignored the lower threshold: %#v checks=%d", status, checks.Load())
 	}
 }

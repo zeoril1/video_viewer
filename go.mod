@@ -8,7 +8,12 @@ go 1.27.1
 require (
 	github.com/anacrolix/generics v0.1.1-0.20251125230353-15d98d46693b // ~53 KB
 	github.com/anacrolix/torrent v1.61.0 // ~1.8 MB
+	github.com/google/uuid v1.6.0 // ~76 KB
 	github.com/jackc/pgx/v5 v5.10.0 // ~2.1 MB
+	github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b
+	github.com/xtls/xray-core v1.260327.1-0.20261109052709-676eaf66f8f0
+	golang.org/x/net v0.62.0 // ~6.5 MB
+	golang.org/x/sys v0.49.0 // ~9 MB
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 )
 
@@ -30,38 +35,43 @@ require (
 	github.com/anacrolix/sync v0.5.5-0.20251119100342-d78dd1f686f1 // indirect; indirect (~27 KB)
 	github.com/anacrolix/upnp v0.1.4 // indirect; indirect (~47 KB)
 	github.com/anacrolix/utp v0.1.0 // indirect; indirect (~83 KB)
+	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect; indirect (~17 KB)
 	github.com/benbjohnson/immutable v0.4.1-0.20221220213129-8932b999621d // indirect; indirect (~145 KB)
 	github.com/bits-and-blooms/bitset v1.2.2 // indirect; indirect (~89 KB)
 	github.com/bradfitz/iter v0.0.0-20191230175014-e8f45d346db8 // indirect; indirect (~3 KB)
 	github.com/cespare/xxhash v1.1.0 // indirect; indirect (~20 KB)
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect; indirect (~207 KB)
 	github.com/dustin/go-humanize v1.0.0 // indirect; indirect (~63 KB)
 	github.com/edsrzf/mmap-go v1.1.0 // indirect; indirect (~18 KB)
 	github.com/go-llsqlite/adapter v0.0.0-20230927005056-7f5ce7f0c916 // indirect; indirect (~15 KB)
 	github.com/go-llsqlite/crawshaw v0.5.6-0.20250312230104-194977a03421 // indirect; indirect (~10 MB)
-	github.com/go-logr/logr v1.4.3 // indirect; indirect (~234 KB)
+	github.com/go-logr/logr v1.4.4 // indirect; indirect (~234 KB)
 	github.com/go-logr/stdr v1.2.2 // indirect; indirect (~25 KB)
 	github.com/google/btree v1.1.2 // indirect; indirect (~111 KB)
 	github.com/google/go-cmp v0.7.0 // indirect; indirect (~459 KB)
-	github.com/google/uuid v1.6.0 // indirect; indirect (~76 KB)
-	github.com/gorilla/websocket v1.5.0 // indirect; indirect (~203 KB)
+	github.com/gorilla/websocket v1.5.3 // indirect; indirect (~203 KB)
 	github.com/huandu/xstrings v1.3.2 // indirect; indirect (~66 KB)
 	github.com/jackc/pgpassfile v1.0.0 // indirect; indirect (~6 KB)
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect; indirect (~7 KB)
 	github.com/jackc/puddle/v2 v2.2.2 // indirect; indirect (~77 KB)
-	github.com/klauspost/cpuid/v2 v2.2.3 // indirect; indirect (~146 KB)
+	github.com/juju/ratelimit v1.0.2 // indirect
+	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/cpuid/v2 v2.4.2 // indirect; indirect (~146 KB)
 	github.com/mattn/go-isatty v0.0.16 // indirect; indirect (~12 KB)
+	github.com/miekg/dns v1.1.73 // indirect
 	github.com/minio/sha256-simd v1.0.0 // indirect; indirect (~351 KB)
+	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	github.com/mr-tron/base58 v1.2.0 // indirect; indirect (~25 KB)
 	github.com/mschoch/smat v0.2.0 // indirect; indirect (~42 KB)
 	github.com/multiformats/go-multihash v0.2.3 // indirect; indirect (~100 KB)
 	github.com/multiformats/go-varint v0.0.6 // indirect; indirect (~9 KB)
 	github.com/pion/datachannel v1.5.9 // indirect; indirect (~70 KB)
-	github.com/pion/dtls/v3 v3.0.3 // indirect; indirect (~773 KB)
+	github.com/pion/dtls/v3 v3.1.5 // indirect; indirect (~773 KB)
 	github.com/pion/ice/v4 v4.0.2 // indirect; indirect (~461 KB)
 	github.com/pion/interceptor v0.1.40 // indirect; indirect (~551 KB)
-	github.com/pion/logging v0.2.3 // indirect; indirect (~37 KB)
+	github.com/pion/logging v0.2.4 // indirect; indirect (~37 KB)
 	github.com/pion/mdns/v2 v2.0.7 // indirect; indirect (~88 KB)
 	github.com/pion/randutil v0.1.0 // indirect; indirect (~20 KB)
 	github.com/pion/rtcp v1.2.15 // indirect; indirect (~302 KB)
@@ -69,32 +79,40 @@ require (
 	github.com/pion/sctp v1.8.33 // indirect; indirect (~446 KB)
 	github.com/pion/sdp/v3 v3.0.9 // indirect; indirect (~114 KB)
 	github.com/pion/srtp/v3 v3.0.4 // indirect; indirect (~232 KB)
-	github.com/pion/stun/v3 v3.0.0 // indirect; indirect (~317 KB)
+	github.com/pion/stun/v3 v3.1.7 // indirect; indirect (~317 KB)
 	github.com/pion/transport/v3 v3.0.7 // indirect; indirect (~397 KB)
+	github.com/pion/transport/v4 v4.1.0 // indirect
 	github.com/pion/turn/v4 v4.0.0 // indirect; indirect (~386 KB)
 	github.com/pion/webrtc/v4 v4.0.0 // indirect; indirect (~1.5 MB)
+	github.com/pires/go-proxyproto v0.16.0 // indirect
 	github.com/pkg/errors v0.9.1 // indirect; indirect (~53 KB)
 	github.com/protolambda/ctxlock v0.1.0 // indirect; indirect (~13 KB)
+	github.com/quic-go/qpack v0.6.0 // indirect
+	github.com/refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect; indirect (~45 KB)
 	github.com/rs/dnscache v0.0.0-20211102005908-e0241e321417 // indirect; indirect (~16 KB)
 	github.com/spaolacci/murmur3 v1.1.0 // indirect; indirect (~23 KB)
 	github.com/tidwall/btree v1.8.1 // indirect; indirect (~177 KB)
-	github.com/wlynxg/anet v0.0.3 // indirect; indirect (~5.3 MB)
+	github.com/wlynxg/anet v0.0.5 // indirect; indirect (~5.3 MB)
+	github.com/yuin/gopher-lua v1.1.2 // indirect
 	go.etcd.io/bbolt v1.3.6 // indirect; indirect (~404 KB)
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect; indirect (~124 KB)
-	go.opentelemetry.io/otel v1.38.0 // indirect; indirect (~14 MB)
-	go.opentelemetry.io/otel/metric v1.38.0 // indirect; indirect (~128 KB)
-	go.opentelemetry.io/otel/trace v1.38.0 // indirect; indirect (~222 KB)
-	golang.org/x/crypto v0.46.0 // indirect; indirect (~5 MB)
+	go.opentelemetry.io/otel v1.45.0 // indirect; indirect (~14 MB)
+	go.opentelemetry.io/otel/metric v1.45.0 // indirect; indirect (~128 KB)
+	go.opentelemetry.io/otel/trace v1.45.0 // indirect; indirect (~222 KB)
+	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
+	golang.org/x/crypto v0.58.0 // indirect; indirect (~5 MB)
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261020153306-9f2b28d4331a // indirect
 	golang.org/x/exp v0.0.0-20251113190631-e25ba8c21ef6 // indirect; indirect (~1.5 MB)
-	golang.org/x/net v0.48.0 // indirect; indirect (~6.5 MB)
-	golang.org/x/sync v0.19.0 // indirect; indirect (~58 KB)
-	golang.org/x/sys v0.39.0 // indirect; indirect (~9 MB)
-	golang.org/x/text v0.32.0 // indirect; indirect (~39 MB)
+	golang.org/x/sync v0.24.0 // indirect; indirect (~58 KB)
+	golang.org/x/text v0.43.0 // indirect; indirect (~39 MB)
 	golang.org/x/time v0.14.0 // indirect; indirect (~39 KB)
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
-	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
-	lukechampine.com/blake3 v1.1.6 // indirect; indirect (~192 KB)
+	google.golang.org/grpc v1.85.0 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+	gvisor.dev/gvisor v0.0.0-20260122175437-89a5d21be8f0 // indirect
+	layeh.com/gopher-luar v1.0.11 // indirect
+	lukechampine.com/blake3 v1.4.1 // indirect; indirect (~192 KB)
 	modernc.org/libc v1.22.3 // indirect; indirect (~36 MB)
 	modernc.org/mathutil v1.5.0 // indirect; indirect (~637 KB)
 	modernc.org/memory v1.5.0 // indirect; indirect (~56 KB)

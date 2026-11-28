@@ -21,6 +21,7 @@ data/*.local.json
 /data/*.conf
 /data/.wireguard-*
 /data/proxies.json
+/data/.proxy-config-*
 
 # OS
 .DS_Store

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zeoril1/video_viewer/internal/vless"
 )
 
 const Interval = 5 * time.Minute
@@ -22,11 +24,17 @@ const routeAttemptTimeout = 3 * time.Second
 
 var ErrUnavailable = errors.New("no recently verified public proxy is available")
 
+func latencyAllowed(latencyMS int64, maxLatencyMS int) bool {
+	return maxLatencyMS == 0 || latencyMS <= int64(maxLatencyMS)
+}
+
 type Item struct {
 	Address   string    `json:"address"`
 	LatencyMS int64     `json:"latency_ms"`
 	CheckedAt time.Time `json:"checked_at"`
 	Source    string    `json:"source"`
+	Protocol  string    `json:"protocol,omitempty"`
+	Name      string    `json:"name,omitempty"`
 }
 
 type Status struct {
@@ -68,6 +76,7 @@ type Manager struct {
 	tlsConfig    *tls.Config
 	targets      []probeTarget
 	probeTimeout time.Duration
+	vless        vlessNetwork
 }
 
 func NewManager(path string) (*Manager, error) {
@@ -75,6 +84,7 @@ func NewManager(path string) (*Manager, error) {
 	m := &Manager{path: path, ctx: ctx, cancel: cancel, items: map[string]Item{}, transports: map[string]*http.Transport{}, failed: map[string]time.Time{}, cursors: map[string]uint64{}, now: time.Now, dial: dialPublic, targets: append([]probeTarget(nil), probeTargets...)}
 	m.ticker = func(d time.Duration) (<-chan time.Time, func()) { t := time.NewTicker(d); return t.C, t.Stop }
 	m.fetch = m.fetchSource
+	m.vless = vless.NewPool()
 	m.probeTimeout = 2500 * time.Millisecond
 	m.check = m.checkProxy
 	m.status = Status{Config: DefaultConfig(), IntervalSeconds: 300, Items: []Item{}}
@@ -154,7 +164,13 @@ func (m *Manager) stop() {
 	m.cursors = map[string]uint64{}
 }
 
-func (m *Manager) Close() { m.stop(); m.wg.Wait() }
+func (m *Manager) Close() {
+	m.stop()
+	m.wg.Wait()
+	if m.vless != nil {
+		m.vless.Close()
+	}
+}
 
 func (m *Manager) Status() Status {
 	m.mu.Lock()
@@ -165,8 +181,8 @@ func (m *Manager) Status() Status {
 	if !m.closed && s.Config.Enabled {
 		now := m.now()
 		for _, item := range m.items {
-			if !now.Before(item.CheckedAt) && now.Sub(item.CheckedAt) < healthyLifetime {
-				s.Items = append(s.Items, item)
+			if !now.Before(item.CheckedAt) && now.Sub(item.CheckedAt) < healthyLifetime && latencyAllowed(item.LatencyMS, s.Config.MaxLatencyMS) {
+				s.Items = append(s.Items, publicItem(item))
 			}
 		}
 	}
@@ -324,7 +340,7 @@ func (m *Manager) refresh(ctx context.Context, cfg Config, generation uint64, ol
 	}
 	healthy := map[string]Item{}
 	for _, item := range old {
-		if age := m.now().Sub(item.CheckedAt); age >= 0 && age < healthyLifetime {
+		if age := m.now().Sub(item.CheckedAt); age >= 0 && age < healthyLifetime && latencyAllowed(item.LatencyMS, cfg.MaxLatencyMS) {
 			healthy[item.Address] = item
 		}
 	}
@@ -341,7 +357,9 @@ func (m *Manager) refresh(ctx context.Context, cfg Config, generation uint64, ol
 				}
 				latency, err := m.check(ctx, item.Address)
 				resultMu.Lock()
-				if err != nil {
+				if errors.Is(err, vless.ErrBusy) {
+					// Capacity pressure is not evidence that a known node died.
+				} else if err != nil || !latencyAllowed(latency, cfg.MaxLatencyMS) {
 					delete(healthy, item.Address)
 				} else {
 					item.LatencyMS = latency
@@ -411,7 +429,27 @@ func (m *Manager) refresh(ctx context.Context, cfg Config, generation uint64, ol
 	}
 }
 
-func (m *Manager) healthyItems() []Item { return m.Status().Items }
+func (m *Manager) healthyItems() []Item {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []Item
+	if m.closed || !m.status.Config.Enabled {
+		return items
+	}
+	now := m.now()
+	for _, item := range m.items {
+		if age := now.Sub(item.CheckedAt); age >= 0 && age < healthyLifetime && latencyAllowed(item.LatencyMS, m.status.Config.MaxLatencyMS) {
+			items = append(items, item)
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].LatencyMS == items[j].LatencyMS {
+			return items[i].Address < items[j].Address
+		}
+		return items[i].LatencyMS < items[j].LatencyMS
+	})
+	return items
+}
 
 func (m *Manager) markFailed(address string) {
 	m.mu.Lock()
@@ -434,7 +472,7 @@ func (m *Manager) transport(address string) (*http.Transport, error) {
 	defer m.mu.Unlock()
 	item, ok := m.items[address]
 	age := m.now().Sub(item.CheckedAt)
-	if m.closed || !m.status.Config.Enabled || !ok || age < 0 || age >= healthyLifetime {
+	if m.closed || !m.status.Config.Enabled || !ok || age < 0 || age >= healthyLifetime || !latencyAllowed(item.LatencyMS, m.status.Config.MaxLatencyMS) {
 		return nil, ErrUnavailable
 	}
 	if t := m.transports[address]; t != nil {
@@ -525,6 +563,9 @@ func (m *Manager) RoundTrip(r *http.Request) (response *http.Response, resultErr
 		if r.Context().Err() != nil {
 			return nil, r.Context().Err()
 		}
+		if errors.Is(err, vless.ErrBusy) {
+			continue
+		}
 		m.markFailed(item.Address)
 	}
 	return nil, ErrUnavailable
@@ -547,13 +588,22 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, routeAttemptTimeout)
-		conn, err := m.openProxyTunnel(attempt, item.Address, address)
+		var conn net.Conn
+		var err error
+		if isVLESS(item.Address) {
+			conn, err = m.vless.DialContext(attempt, item.Address, network, address)
+		} else {
+			conn, err = m.openProxyTunnel(attempt, item.Address, address)
+		}
 		cancel()
 		if err == nil {
 			return conn, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, vless.ErrBusy) {
+			continue
 		}
 		m.markFailed(item.Address)
 	}

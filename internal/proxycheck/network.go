@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zeoril1/video_viewer/internal/vless"
 )
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
@@ -91,6 +93,9 @@ func dialResolvedPublic(ctx context.Context, network, port string, ips []netip.A
 }
 
 func (m *Manager) proxyTransport(raw string) *http.Transport {
+	if isVLESS(raw) {
+		return m.vlessTransport(raw)
+	}
 	u, _ := url.Parse(raw)
 	return &http.Transport{
 		Proxy: http.ProxyURL(u), DialContext: m.dial,
@@ -132,6 +137,9 @@ func (m *Manager) checkProxy(ctx context.Context, address string) (int64, error)
 		resp, err := client.Do(req)
 		if err != nil {
 			targetCancel()
+			if errors.Is(err, vless.ErrBusy) {
+				return 0, vless.ErrBusy
+			}
 			kinds = append(kinds, probeErrorKind(err))
 			continue
 		}

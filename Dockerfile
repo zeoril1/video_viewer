@@ -43,6 +43,9 @@ WORKDIR /app
 
 COPY --from=build /out/app /app/app
 
+# License for the embedded Xray-core outbound runtime.
+COPY third_party/licenses /app/licenses
+
 # Статика gateway (в compose перекрывается volume).
 COPY web /app/web
 

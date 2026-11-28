@@ -50,7 +50,7 @@ func TestLiveBoundedHTTPSProxySmoke(t *testing.T) {
 			}
 		}
 	}
-	var checked, verified atomic.Int32
+	var checked, verified, eligible atomic.Int32
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var latencies []int64
@@ -67,6 +67,9 @@ func TestLiveBoundedHTTPSProxySmoke(t *testing.T) {
 				checked.Add(1)
 				if latency, err := m.checkProxy(ctx, address); err == nil {
 					verified.Add(1)
+					if latencyAllowed(latency, DefaultConfig().MaxLatencyMS) {
+						eligible.Add(1)
+					}
 					mu.Lock()
 					latencies = append(latencies, latency)
 					mu.Unlock()
@@ -91,7 +94,7 @@ func TestLiveBoundedHTTPSProxySmoke(t *testing.T) {
 	}
 	close(jobs)
 	wg.Wait()
-	t.Logf("sources_ok=%d/%d candidates=%d checked=%d verified=%d latency_ms=%v failure_types=%v", sourcesOK.Load(), len(sources), len(candidates), checked.Load(), verified.Load(), latencies, failureTypes)
+	t.Logf("sources_ok=%d/%d candidates=%d checked=%d verified=%d within_default_latency=%d latency_ms=%v failure_types=%v", sourcesOK.Load(), len(sources), len(candidates), checked.Load(), verified.Load(), eligible.Load(), latencies, failureTypes)
 	if sourcesOK.Load() == 0 {
 		t.Log("source discovery was unavailable; this does not establish proxy availability")
 	}

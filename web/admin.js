@@ -31,7 +31,9 @@ const vpnStatusEl = document.getElementById('vpn-status');
 const proxiesPanel = document.getElementById('proxies-panel');
 const proxiesForm = document.getElementById('proxies-form');
 const proxiesEnabled = document.getElementById('proxies-enabled');
+const proxiesMaxLatency = document.getElementById('proxies-max-latency');
 const proxiesSources = document.getElementById('proxies-sources');
+const proxiesAddSubscription = document.getElementById('proxies-add-subscription');
 const proxiesStatic = document.getElementById('proxies-static');
 const proxiesSave = document.getElementById('proxies-save');
 const proxiesRefresh = document.getElementById('proxies-refresh');
@@ -330,6 +332,8 @@ vpnForm.addEventListener('submit', async (event) => {
 });
 
 // ---- Резервные прокси ----
+const PROXY_VLESS_SUBSCRIPTION = 'https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt';
+
 function proxyStatus(text, kind = '', origin = 'action') {
   proxiesStatusEl.textContent = text;
   proxiesStatusEl.className = 'proxy-status' + (kind ? ' ' + kind : '');
@@ -346,6 +350,22 @@ function proxyNumber(value) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
 }
 
+function proxyLatencyLimit(config) {
+  const value = config.max_latency_ms;
+  return value === undefined || value === null ? 1000 : proxyNumber(value);
+}
+
+function proxyType(item) {
+  const protocol = String(item.protocol || String(item.address || '').split('://')[0]).toLowerCase();
+  return { http: 'HTTP', https: 'HTTPS', vless: 'VLESS' }[protocol] || '—';
+}
+
+function proxyDisplayAddress(address) {
+  if (!/^vless:\/\//i.test(address || '')) return address || '—';
+  try { return 'vless://' + new URL(address).host; }
+  catch (error) { return 'VLESS'; }
+}
+
 function proxyPanelVisible() {
   return currentTab === 'proxies' && !proxiesPanel.hidden && !document.hidden && !proxiesAccessDenied;
 }
@@ -353,7 +373,7 @@ function proxyPanelVisible() {
 function updateProxyControls() {
   const action = proxiesRequest && proxiesRequest.kind !== 'status';
   const disabled = !proxiesLoaded || proxiesAccessDenied || (proxiesRequest && proxiesRequest.kind === 'save');
-  for (const input of [proxiesEnabled, proxiesSources, proxiesStatic]) input.disabled = !!disabled;
+  for (const input of [proxiesEnabled, proxiesMaxLatency, proxiesSources, proxiesAddSubscription, proxiesStatic]) input.disabled = !!disabled;
   proxiesSave.disabled = !proxiesLoaded || proxiesAccessDenied || !!action || !proxiesDirty;
   proxiesRefresh.disabled = !proxiesLoaded || proxiesAccessDenied || !!action || !!(proxiesData && proxiesData.running);
   proxiesSave.textContent = proxiesRequest && proxiesRequest.kind === 'save' ? 'Сохраняем…' : 'Сохранить настройки';
@@ -364,6 +384,7 @@ function updateProxyControls() {
 
 function fillProxyForm(config) {
   proxiesEnabled.checked = !!config.enabled;
+  proxiesMaxLatency.value = String(proxyLatencyLimit(config));
   proxiesSources.value = Array.isArray(config.sources) ? config.sources.join('\n') : '';
   proxiesStatic.value = Array.isArray(config.static) ? config.static.join('\n') : '';
 }
@@ -376,6 +397,8 @@ function renderProxies(data) {
   const routes = { vpn: 'VPN (основной)', proxy: 'Резервные прокси', unavailable: 'Нет доступного маршрута' };
   document.getElementById('proxies-route').textContent = routes[data.active_route] || '—';
   document.getElementById('proxies-count').textContent = proxyNumber(data.available) + ' / ' + proxyNumber(data.candidates);
+  const limit = proxyLatencyLimit(data.config);
+  document.getElementById('proxies-latency-limit').textContent = limit ? limit + ' мс' : 'Без ограничения';
   document.getElementById('proxies-state').textContent = data.running ? 'Идёт поиск и проверка'
     : data.config.enabled ? 'Ожидает следующей проверки' : 'Резервные прокси выключены';
   document.getElementById('proxies-started').textContent = proxyDate(data.last_started_at);
@@ -392,11 +415,17 @@ function renderProxies(data) {
   for (const item of items) {
     const row = document.createElement('tr');
     const latency = item.latency_ms === null || item.latency_ms === '' ? NaN : Number(item.latency_ms);
-    for (const text of [item.address || '—', Number.isFinite(latency) && latency >= 0 ? Math.round(latency) + ' мс' : '—',
-      proxyDate(item.checked_at), item.source === 'static' || item.source === 'manual' ? 'Вручную' : item.source || '—']) {
+    for (const text of [proxyDisplayAddress(item.address), Number.isFinite(latency) && latency >= 0 ? Math.round(latency) + ' мс' : '—',
+      proxyDate(item.checked_at), item.source === 'static' || item.source === 'manual' ? 'Вручную' : item.source || '—', proxyType(item)]) {
       const cell = document.createElement('td');
       cell.textContent = text;
       row.appendChild(cell);
+    }
+    if (typeof item.name === 'string' && item.name) {
+      const name = document.createElement('small');
+      name.className = 'proxy-node-name';
+      name.textContent = item.name;
+      row.children[0].appendChild(name);
     }
     proxiesBody.appendChild(row);
   }
@@ -485,6 +514,10 @@ function proxyLines(value) {
 
 function proxyConfigFromForm() {
   const sources = proxyLines(proxiesSources.value), addresses = proxyLines(proxiesStatic.value);
+  const latencyText = String(proxiesMaxLatency.value).trim(), maxLatency = Number(latencyText);
+  if (!latencyText || !Number.isInteger(maxLatency) || maxLatency < 0 || maxLatency > 60000) {
+    throw new Error('Максимальная задержка должна быть целым числом от 0 до 60000 мс.');
+  }
   sources.forEach((source, index) => {
     let url;
     try { url = new URL(source); } catch (error) {}
@@ -495,12 +528,17 @@ function proxyConfigFromForm() {
   addresses.forEach((address, index) => {
     let url;
     try { url = new URL(address.includes('://') ? address : 'http://' + address); } catch (error) {}
+    if (url && url.protocol === 'vless:') {
+      if (url.hostname && url.username && !url.password && url.port && Number(url.port) >= 1 && Number(url.port) <= 65535 &&
+        (!url.pathname || url.pathname === '/')) return;
+      throw new Error('Прокси ' + (index + 1) + ': укажите полную VLESS-ссылку с идентификатором, сервером и портом.');
+    }
     if (!url || !['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password ||
       (url.pathname && url.pathname !== '/') || url.search || url.hash) {
-      throw new Error('Прокси ' + (index + 1) + ': укажите HTTP(S)-адрес IP:порт без логина и пароля.');
+      throw new Error('Прокси ' + (index + 1) + ': укажите HTTP(S)-адрес IP:порт без логина и пароля или полную VLESS-ссылку.');
     }
   });
-  return { enabled: !!proxiesEnabled.checked, sources, static: addresses };
+  return { enabled: !!proxiesEnabled.checked, max_latency_ms: maxLatency, sources, static: addresses };
 }
 
 function proxyFormChanged() {
@@ -509,8 +547,18 @@ function proxyFormChanged() {
   updateProxyControls();
 }
 proxiesEnabled.addEventListener('change', proxyFormChanged);
+proxiesMaxLatency.addEventListener('input', proxyFormChanged);
 proxiesSources.addEventListener('input', proxyFormChanged);
 proxiesStatic.addEventListener('input', proxyFormChanged);
+proxiesAddSubscription.addEventListener('click', () => {
+  if (proxiesAddSubscription.disabled) return;
+  const sources = proxyLines(proxiesSources.value);
+  const exists = sources.includes(PROXY_VLESS_SUBSCRIPTION);
+  if (!exists) sources.push(PROXY_VLESS_SUBSCRIPTION);
+  proxiesSources.value = sources.join('\n');
+  proxyFormChanged();
+  proxyStatus((exists ? 'Подписка zieng2/wl уже есть в форме.' : 'Подписка zieng2/wl добавлена в форму.') + ' Сохраните настройки, чтобы применить изменения.');
+});
 
 proxiesForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -532,10 +580,7 @@ proxiesForm.addEventListener('submit', async event => {
     if (proxiesRequest !== request) return;
     if (editVersion === proxiesEditVersion) proxiesDirty = false;
     if (data && data.config) renderProxies(data);
-    else {
-      proxiesData = { ...(proxiesData || {}), config };
-      if (!proxiesDirty) fillProxyForm(config);
-    }
+    else renderProxies({ ...(proxiesData || {}), config });
     proxyStatus('Настройки резервных прокси сохранены.', 'success');
     saved = true;
   } catch (error) { proxyRequestError(request, error, 'Не удалось сохранить настройки: '); }

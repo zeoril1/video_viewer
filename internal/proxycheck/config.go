@@ -4,6 +4,7 @@ package proxycheck
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/zeoril1/video_viewer/internal/vless"
 )
 
 const (
@@ -22,20 +25,20 @@ const (
 	maxSources          = 10
 	maxSourceBytes      = 1 << 20
 	maxConfigBytes      = 256 << 10
+	defaultMaxLatencyMS = 1000
 )
 
 type Config struct {
-	Enabled bool     `json:"enabled"`
-	Sources []string `json:"sources"`
-	Static  []string `json:"static"`
+	Enabled      bool     `json:"enabled"`
+	Sources      []string `json:"sources"`
+	Static       []string `json:"static"`
+	MaxLatencyMS int      `json:"max_latency_ms"`
 }
 
 func DefaultConfig() Config {
 	return Config{Enabled: true, Sources: []string{
-		"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-		"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-		"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-	}, Static: []string{}}
+		"https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+	}, Static: []string{}, MaxLatencyMS: defaultMaxLatencyMS}
 }
 
 func copyConfig(c Config) Config {
@@ -45,10 +48,13 @@ func copyConfig(c Config) Config {
 }
 
 func validateConfig(c Config) (Config, error) {
+	if c.MaxLatencyMS < 0 || c.MaxLatencyMS > 60000 {
+		return Config{}, errors.New("Максимальная задержка должна быть от 0 до 60000 мс; 0 — без ограничения")
+	}
 	if len(c.Sources) > maxSources || len(c.Static) > maxCandidates {
 		return Config{}, errors.New("Допускается не более 10 источников и 300 заданных прокси")
 	}
-	out := Config{Enabled: c.Enabled, Sources: []string{}, Static: []string{}}
+	out := Config{Enabled: c.Enabled, Sources: []string{}, Static: []string{}, MaxLatencyMS: c.MaxLatencyMS}
 	seen := map[string]bool{}
 	for _, raw := range c.Sources {
 		raw = strings.TrimSpace(raw)
@@ -64,7 +70,7 @@ func validateConfig(c Config) (Config, error) {
 	for _, raw := range c.Static {
 		addr, ok := normalizeProxy(raw)
 		if !ok {
-			return Config{}, errors.New("Укажите публичные HTTP(S)-прокси в формате адрес:порт без логина и пароля")
+			return Config{}, errors.New("Укажите публичный HTTP(S)-прокси или корректную VLESS-ссылку")
 		}
 		if !seen[addr] {
 			seen[addr] = true
@@ -85,6 +91,10 @@ func validSourceURL(raw string) bool {
 
 func normalizeProxy(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
+	if isVLESS(raw) {
+		profile, err := vless.Parse(raw)
+		return profile.URI, err == nil
+	}
 	if raw == "" || len(raw) > 512 || strings.ContainsAny(raw, "\r\n\t @") {
 		return "", false
 	}
@@ -154,6 +164,17 @@ func publicIP(ip netip.Addr) bool {
 }
 
 func parseList(data []byte) []string {
+	// VLESS subscriptions can be plain URI lists or a base64-wrapped list.
+	if !bytes.Contains(data, []byte("://")) {
+		compact := strings.Join(strings.Fields(string(data)), "")
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			decoded, err := encoding.DecodeString(compact)
+			if err == nil && len(decoded) <= maxSourceBytes && bytes.Contains(bytes.ToLower(decoded), []byte("vless://")) {
+				data = decoded
+				break
+			}
+		}
+	}
 	var values []string
 	seen := map[string]bool{}
 	add := func(raw string) {
@@ -207,7 +228,7 @@ func parseList(data []byte) []string {
 	}
 	for _, line := range strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.Contains(line, "@") {
+		if strings.Contains(line, "@") && !isVLESS(line) {
 			continue
 		}
 		if fields := strings.Fields(line); len(fields) > 0 {
@@ -230,13 +251,38 @@ func readConfig(path string) (Config, error) {
 	if err != nil || len(data) > maxConfigBytes {
 		return Config{}, errors.New("cannot read saved proxy configuration")
 	}
-	var c Config
+	// Only stored configurations receive the migration default. An explicit zero
+	// remains unlimited, as do existing in-process Config literals with zero values.
+	c := Config{MaxLatencyMS: defaultMaxLatencyMS}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return Config{}, errors.New("invalid saved proxy configuration")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields)
+	if _, current := fields["max_latency_ms"]; !current && legacyDefaultSources(c.Sources) {
+		c.Sources = DefaultConfig().Sources
+	}
 	return validateConfig(c)
+}
+
+func legacyDefaultSources(sources []string) bool {
+	legacy := map[string]bool{
+		"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt":                          true,
+		"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt":                     true,
+		"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt": true,
+	}
+	if len(sources) != len(legacy) {
+		return false
+	}
+	for _, source := range sources {
+		if !legacy[source] {
+			return false
+		}
+		delete(legacy, source)
+	}
+	return true
 }
 
 func saveConfig(path string, c Config) error {

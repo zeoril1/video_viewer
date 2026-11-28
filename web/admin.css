@@ -274,19 +274,21 @@ tr.flash-err {
 .proxy-status.success { color: var(--success); }
 .proxy-check-error { overflow-wrap: anywhere; font-size: 13px; }
 .proxy-table-wrap { max-width: 100%; overflow-x: auto; }
-.proxy-table { min-width: 550px; table-layout: fixed; }
+.proxy-table { min-width: 650px; table-layout: fixed; }
 .proxy-table th:nth-child(1) { width: 28%; }
-.proxy-table th:nth-child(2) { width: 14%; }
-.proxy-table th:nth-child(3) { width: 23%; }
-.proxy-table th:nth-child(4) { width: 35%; }
+.proxy-table th:nth-child(2) { width: 12%; }
+.proxy-table th:nth-child(3) { width: 22%; }
+.proxy-table th:nth-child(4) { width: 28%; }
+.proxy-table th:nth-child(5) { width: 10%; }
 .proxy-table td { overflow-wrap: anywhere; }
 .proxy-table td:nth-child(2) { white-space: nowrap; }
+.proxy-node-name { display: block; margin-top: 4px; color: var(--muted); }
 .proxy-form { display: grid; gap: 10px; margin-top: 26px; max-width: 760px; }
 .proxy-form h3 { margin: 0 0 4px; font-size: 17px; }
 .proxy-form label { font-weight: 600; }
 .proxy-form .proxy-toggle { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
 .proxy-form input[type="checkbox"] { accent-color: var(--accent); }
-.proxy-form textarea {
+.proxy-form textarea, .proxy-form input[type="number"] {
   width: 100%;
   min-width: 0;
   padding: 10px 12px;
@@ -296,8 +298,9 @@ tr.flash-err {
   color: var(--text);
   font: inherit;
   font-size: 13px;
-  resize: vertical;
 }
+.proxy-form textarea { resize: vertical; }
+.proxy-form input[type="number"] { max-width: 180px; }
 .proxy-form .storage-note { margin: 0 0 6px; }
 .proxy-form button { justify-self: start; }
 .proxies-panel button:disabled { opacity: .5; cursor: default; }

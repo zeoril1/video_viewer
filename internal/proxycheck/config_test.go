@@ -2,6 +2,7 @@ package proxycheck
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -65,7 +66,7 @@ func TestPersistentConfigAtomicReloadAndBadStoredRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.Status().Config.Enabled || len(m.Status().Config.Sources) != 3 {
+	if !m.Status().Config.Enabled || len(m.Status().Config.Sources) != 1 || m.Status().Config.MaxLatencyMS != 1000 {
 		t.Fatal("missing default sources")
 	}
 	config := Config{Enabled: false, Sources: []string{"https://example.com/proxies.txt"}, Static: []string{"8.8.8.8:8080"}}
@@ -127,5 +128,90 @@ func TestCandidateParserBound(t *testing.T) {
 	}
 	if got := len(parseList([]byte(lines.String()))); got != maxParsedCandidates {
 		t.Fatalf("parsed candidate count %d", got)
+	}
+}
+
+func TestMaxLatencyValidationAndDefaultSubscription(t *testing.T) {
+	defaults := DefaultConfig()
+	if defaults.MaxLatencyMS != 1000 || !reflect.DeepEqual(defaults.Sources, []string{"https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt"}) {
+		t.Fatalf("unexpected default proxy settings %#v", defaults)
+	}
+	for _, limit := range []int{-1, 0, 1, 1000, 60000, 60001} {
+		config, err := validateConfig(Config{MaxLatencyMS: limit})
+		valid := limit >= 0 && limit <= 60000
+		if valid && (err != nil || config.MaxLatencyMS != limit) {
+			t.Errorf("valid max latency %d changed or rejected: config=%#v err=%v", limit, config, err)
+		}
+		if !valid && err == nil {
+			t.Errorf("invalid max latency %d accepted", limit)
+		}
+	}
+}
+
+func TestStoredLatencyMigrationPreservesExplicitZeroAndCustomSources(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		field string
+		want  int
+	}{
+		{name: "legacy missing field", want: 1000},
+		{name: "explicit unlimited", field: `,"max_latency_ms":0`, want: 0},
+		{name: "custom threshold", field: `,"max_latency_ms":2400`, want: 2400},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "proxies.json")
+			data := `{"enabled":false,"sources":["https://example.com/custom-list"],"static":[]` + test.field + `}`
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			config, err := readConfig(path)
+			if err != nil || config.MaxLatencyMS != test.want || !reflect.DeepEqual(config.Sources, []string{"https://example.com/custom-list"}) {
+				t.Fatalf("migration replaced explicit settings: %#v err=%v", config, err)
+			}
+		})
+	}
+}
+
+func TestMaxLatencyPersistsIncludingUnlimitedZero(t *testing.T) {
+	for _, limit := range []int{0, 1000, 60000} {
+		path := filepath.Join(t.TempDir(), "proxies.json")
+		if err := saveConfig(path, Config{MaxLatencyMS: limit}); err != nil {
+			t.Fatal(err)
+		}
+		config, err := readConfig(path)
+		if err != nil || config.MaxLatencyMS != limit {
+			t.Fatalf("latency limit %d did not survive restart: %#v err=%v", limit, config, err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), `"max_latency_ms": `+strconv.Itoa(limit)) {
+			t.Fatalf("latency limit is missing from persisted JSON: %s err=%v", data, err)
+		}
+	}
+}
+
+func TestLegacyDefaultSourceMigrationDoesNotOverrideNewExplicitSettings(t *testing.T) {
+	sources := []string{
+		"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+		"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+		"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+	}
+	for _, current := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "proxies.json")
+		fields := map[string]any{"enabled": false, "sources": sources, "static": []string{}}
+		if current {
+			fields["max_latency_ms"] = 0
+		}
+		data, _ := json.Marshal(fields)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		config, err := readConfig(path)
+		want := DefaultConfig().Sources
+		if current {
+			want = sources
+		}
+		if err != nil || !reflect.DeepEqual(config.Sources, want) {
+			t.Fatalf("source migration current=%v config=%#v err=%v", current, config, err)
+		}
 	}
 }

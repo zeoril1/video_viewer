@@ -12,6 +12,8 @@ video_viewer.exe
 data/*.local.json
 data/*.conf
 data/.wireguard-*
+data/proxies.json
+data/.proxy-config-*
 output/design-preview
 tools/jackett-vpn/tests/bin
 tools/jackett-vpn/tests/obj

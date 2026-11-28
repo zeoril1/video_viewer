@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const snapshot = {
-  config: { enabled: true, sources: ['https://example.org/proxies.txt'], static: ['198.51.100.1:8080'] },
+  config: { enabled: true, max_latency_ms: 1000, sources: ['https://example.org/proxies.txt'], static: ['198.51.100.1:8080'] },
   interval_seconds: 300, running: false, active_route: 'vpn', vpn_configured: true,
   last_started_at: '2026-11-28T09:00:00Z', last_finished_at: '2026-11-28T09:00:20Z', next_run_at: '2026-11-28T09:05:00Z',
   candidates: 30, available: 2, last_error: '',
@@ -62,10 +62,13 @@ test('proxy status renders available addresses, latency units and observed route
   f.context.renderProxies(snapshot);
   assert.equal(f.node('proxies-count').textContent, '2 / 30');
   assert.equal(f.node('proxies-route').textContent, 'VPN (основной)');
+  assert.equal(f.node('proxies-latency-limit').textContent, '1000 мс');
   assert.match(f.node('proxies-interval').textContent, /5 мин\./);
   assert.equal(f.node('proxies-body').children[0].children[1].textContent, '126 мс');
   assert.equal(f.node('proxies-body').children[1].children[1].textContent, '0 мс');
   assert.equal(f.node('proxies-body').children[1].children[3].textContent, 'Вручную');
+  assert.equal(f.node('proxies-body').children[0].children[4].textContent, 'HTTP');
+  assert.equal(f.node('proxies-body').children[1].children[4].textContent, 'HTTPS');
   assert.match(f.node('proxies-finished').textContent, /2026/);
   f.context.renderProxies({ ...snapshot, active_route: 'proxy', last_error: '<img src=x onerror=alert(1)>',
     items: [{ address: '<script>proxy</script>', latency_ms: null, source: '<svg onload=alert(1)>' }] });
@@ -145,9 +148,12 @@ test('editing during a delayed status request preserves unsaved settings', async
   const loading = f.context.loadProxies();
   f.edit('proxies-sources', 'https://my-source.example/list.txt');
   f.edit('proxies-enabled', false);
+  f.edit('proxies-max-latency', '2500');
   finish(response({ ...snapshot, available: 1 })); await loading;
   assert.equal(f.node('proxies-sources').value, 'https://my-source.example/list.txt');
   assert.equal(f.node('proxies-enabled').checked, false);
+  assert.equal(f.node('proxies-max-latency').value, '2500');
+  assert.equal(f.node('proxies-latency-limit').textContent, '1000 мс');
   assert.equal(f.node('proxies-count').textContent, '1 / 30');
   assert.equal(f.node('proxies-dirty').hidden, false);
 });
@@ -162,7 +168,7 @@ test('configuration save sends normalized lists and can accept an empty successf
   assert.equal(f.calls[0].url, '/api/admin/proxies');
   assert.equal(f.calls[0].options.method, 'PUT');
   assert.equal(f.calls[0].options.headers['Content-Type'], 'application/json');
-  assert.deepEqual(JSON.parse(f.calls[0].options.body), { enabled: false,
+  assert.deepEqual(JSON.parse(f.calls[0].options.body), { enabled: false, max_latency_ms: 1000,
     sources: ['https://source.example/proxies.txt'], static: ['198.51.100.42:8080', 'https://198.51.100.43:8443'] });
   assert.equal(f.node('proxies-dirty').hidden, true);
   assert.equal(f.node('proxies-save').disabled, true);
@@ -227,6 +233,8 @@ test('API authorization failures show a clear error and stop polling', async () 
     assert.match(f.node('proxies-status').textContent, status === 401 ? /Сессия истекла/ : /Нет доступа/);
     assert.equal(f.node('proxies-save').disabled, true);
     assert.equal(f.node('proxies-refresh').disabled, true);
+    assert.equal(f.node('proxies-max-latency').disabled, true);
+    assert.equal(f.node('proxies-add-subscription').disabled, true);
     assert.equal(f.timers.size, 0);
     await f.context.loadProxies();
     assert.equal(f.calls.length, 1);
@@ -244,4 +252,109 @@ test('failed configuration and manual refresh requests keep input and release co
   await f.node('proxies-refresh').events.click();
   assert.equal(f.node('proxies-refresh').disabled, false);
   assert.match(f.node('proxies-status').textContent, /Не удалось запустить проверку/);
+});
+
+test('latency threshold defaults to 1000, saves inclusive boundaries and preserves explicit zero', async () => {
+  for (const maxLatency of [0, 2500, 60000]) {
+    const f = harness(async () => response(null, 204));
+    f.context.renderProxies({ ...snapshot, config: { enabled: true, sources: [], static: [] } });
+    assert.equal(f.node('proxies-max-latency').value, '1000');
+    f.edit('proxies-max-latency', String(maxLatency));
+    await f.submit();
+    assert.equal(JSON.parse(f.calls[0].options.body).max_latency_ms, maxLatency);
+    assert.equal(f.node('proxies-max-latency').value, String(maxLatency));
+    assert.equal(f.node('proxies-latency-limit').textContent, maxLatency ? maxLatency + ' мс' : 'Без ограничения');
+    f.context.renderProxies({ ...snapshot, config: { ...snapshot.config, max_latency_ms: maxLatency } });
+    assert.equal(f.node('proxies-latency-limit').textContent, maxLatency ? maxLatency + ' мс' : 'Без ограничения');
+  }
+});
+
+test('invalid latency thresholds cannot be saved and stay available for correction', async () => {
+  const f = harness();
+  f.context.renderProxies(snapshot);
+  for (const invalid of ['', ' ', '-1', '60001', '42.5', 'NaN', 'Infinity']) {
+    f.edit('proxies-max-latency', invalid);
+    await f.submit();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.node('proxies-max-latency').value, invalid);
+    assert.equal(f.node('proxies-save').disabled, false);
+    assert.match(f.node('proxies-status').textContent, /целым числом от 0 до 60000 мс/);
+  }
+});
+
+test('available table and saved threshold follow filtered server results while latency edits stay dirty', async () => {
+  const filtered = { ...snapshot, config: { ...snapshot.config, max_latency_ms: 100 }, available: 1,
+    items: [snapshot.items[1]] };
+  const f = harness(async () => response(filtered));
+  f.context.renderProxies(snapshot);
+  f.edit('proxies-max-latency', '5000');
+  await f.context.loadProxies();
+  assert.equal(f.node('proxies-max-latency').value, '5000');
+  assert.equal(f.node('proxies-latency-limit').textContent, '100 мс');
+  assert.equal(f.node('proxies-count').textContent, '1 / 30');
+  assert.equal(f.node('proxies-body').children.length, 1);
+  assert.equal(f.node('proxies-body').children[0].children[0].textContent, snapshot.items[1].address);
+  assert.equal(f.node('proxies-body').children[0].children[1].textContent, '0 мс');
+  assert.equal(f.node('proxies-dirty').hidden, false);
+});
+
+test('manual VLESS links are preserved in explicit saves and rendered without connection identifiers', async () => {
+  const vless = 'vless://11111111-2222-3333-4444-555555555555@node.example:443?encryption=none&security=tls&type=ws&path=%2Fvideo#Example%20node';
+  const f = harness(async () => response(null, 204));
+  f.context.renderProxies(snapshot);
+  f.edit('proxies-static', vless + '\n' + vless);
+  await f.submit();
+  assert.deepEqual(JSON.parse(f.calls[0].options.body).static, [vless]);
+  f.context.renderProxies({ ...snapshot, items: [{ address: vless, protocol: 'vless', name: '<img src=x onerror=alert(1)>',
+    latency_ms: 42, checked_at: snapshot.last_finished_at, source: 'static' }] });
+  const row = f.node('proxies-body').children[0];
+  assert.equal(row.children[0].textContent, 'vless://node.example:443');
+  assert.equal(row.children[0].innerHTML, '');
+  assert.equal(row.children[0].children[0].textContent, '<img src=x onerror=alert(1)>');
+  assert.equal(row.children[0].children[0].innerHTML, '');
+  assert.equal(row.children[1].textContent, '42 мс');
+  assert.equal(row.children[4].textContent, 'VLESS');
+  f.context.renderProxies({ ...snapshot, items: [{ address: 'vless://node.example:443' }] });
+  assert.equal(f.node('proxies-body').children[0].children[4].textContent, 'VLESS');
+});
+
+test('malformed manual VLESS links are rejected without echoing their identifiers', async () => {
+  const f = harness();
+  f.context.renderProxies(snapshot);
+  for (const invalid of ['vless://node.example:443', 'vless://private-id@node.example',
+    'vless://private-id:password@node.example:443', 'vless://private-id@node.example:443/path']) {
+    f.edit('proxies-static', invalid); await f.submit();
+    assert.equal(f.calls.length, 0);
+    assert.match(f.node('proxies-status').className, /error/);
+    assert.doesNotMatch(f.node('proxies-status').textContent, /private-id|password/);
+  }
+});
+
+test('subscription button appends the confirmed raw URL once and requires an explicit save', async () => {
+  const subscription = 'https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt';
+  const f = harness(async () => response(null, 204));
+  f.context.renderProxies(snapshot);
+  assert.equal(f.node('proxies-add-subscription').disabled, false);
+  f.node('proxies-add-subscription').events.click();
+  f.node('proxies-add-subscription').events.click();
+  assert.equal(f.node('proxies-sources').value, snapshot.config.sources[0] + '\n' + subscription);
+  assert.equal(f.node('proxies-dirty').hidden, false);
+  assert.equal(f.node('proxies-save').disabled, false);
+  assert.match(f.node('proxies-status').textContent, /Сохраните настройки/);
+  assert.equal(f.calls.length, 0);
+  await f.context.loadProxies();
+  assert.equal(f.node('proxies-sources').value, snapshot.config.sources[0] + '\n' + subscription);
+  await f.submit();
+  assert.deepEqual(JSON.parse(f.calls.find(call => call.options.method === 'PUT').options.body).sources,
+    [...snapshot.config.sources, subscription]);
+});
+
+test('HTML exposes integer latency constraints, HTTPS measurement and explicit subscription action', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/admin.html'), 'utf8');
+  assert.match(html, /id="proxies-max-latency" type="number" min="0" max="60000" step="1"/);
+  assert.match(html, /Измеряется задержка HTTPS-запроса через сервер\. Всё выше порога исключается из списка и резерва/);
+  assert.match(html, /0 — без ограничения/);
+  assert.match(html, /id="proxies-add-subscription"[^>]+type="button"/);
+  assert.match(html, /admin\.css\?v=8/);
+  assert.match(html, /admin\.js\?v=8/);
 });
