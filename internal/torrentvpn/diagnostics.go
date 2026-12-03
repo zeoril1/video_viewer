@@ -52,6 +52,7 @@ type VPNCheckResult struct {
 	Message         string               `json:"message"`
 	Steps           []VPNCheckStep       `json:"steps"`
 	WireGuard       WireGuardDiagnostics `json:"wireguard"`
+	UDP             *vpnUDPCheck         `json:"udp,omitempty"`
 }
 
 // Optional capabilities keep the normal proxy interface and its fakes small.
@@ -100,10 +101,19 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	tunnel, status, generation := m.tunnel, m.status, m.generation
 	result.ConfigUpdatedAt = status.UpdatedAt
 	m.mu.Unlock()
+	var udpBefore *vpnUDPSnapshot
+	wire, observeUDP := tunnel.(*wireTunnel)
+	if observeUDP {
+		udpBefore = wire.snapshotUDPCheck()
+	}
 	defer func() {
 		cancel()
 		if provider, ok := tunnel.(diagnosticWireGuard); ok {
 			result.WireGuard = provider.WireGuardDiagnostics()
+		}
+		var udp *vpnUDPCheck
+		if udpBefore != nil {
+			udp = wire.finishUDPCheck(udpBefore, result.WireGuard)
 		}
 		m.mu.Lock()
 		if m.closed {
@@ -112,8 +122,14 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		} else if m.generation != generation {
 			result.OK = false
 			result.Message = "Конфиг VPN изменился во время проверки. Запустите проверку заново"
-		} else if result.WireGuard.MTU > 0 {
-			result.Message += fmt.Sprintf(" MTU туннеля: %d.", result.WireGuard.MTU)
+		} else {
+			if result.WireGuard.MTU > 0 {
+				result.Message += fmt.Sprintf(" MTU туннеля: %d.", result.WireGuard.MTU)
+			}
+			if udp != nil {
+				result.UDP = udp
+				result.Message += "\n" + udp.message()
+			}
 		}
 		m.checkRunning = false
 		m.checkCancel = nil

@@ -171,6 +171,13 @@ func testWireGuardProxyInsideTunnel(t *testing.T, clientMTU int) {
 	if err != nil || !result.OK || !result.WireGuard.Available || result.WireGuard.MTU != clientMTU || result.WireGuard.LastHandshakeAt == nil || result.WireGuard.RXBytes == 0 || result.WireGuard.TXBytes == 0 {
 		t.Fatalf("encrypted VPN diagnostic failed: %s %v", result.Message, err)
 	}
+	if result.UDP == nil || result.UDP.TunnelStartedAt.IsZero() || result.UDP.AddressFamily != "IPv4" || result.UDP.ActiveReaders == 0 ||
+		result.UDP.WireGuard == nil || result.UDP.WireGuard.RXBytes == 0 || result.UDP.WireGuard.TXBytes == 0 {
+		t.Fatalf("missing receive and send evidence for encrypted traffic: %#v", result.UDP)
+	}
+	if result.UDP.Namespace != nil && result.UDP.Namespace.Received == 0 {
+		t.Fatal("Linux UDP counters did not record received WireGuard datagrams")
+	}
 	assertCheckSteps(t, result, "ok", "ok", "ok", "ok")
 	// The comparison preserves the same verified TLS and image request inside
 	// the encrypted peer; only the first ClientHello record framing changes.

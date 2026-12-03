@@ -38,6 +38,9 @@ type wireTunnel struct {
 	dnsCursor     atomic.Uint64
 	dnsHedgeDelay time.Duration
 	mtu           int
+	udpObserver   *wireUDPObserver
+	udpIPv6       bool
+	startedAt     time.Time
 }
 
 func openTunnel(c tunnelConfig) (networkTunnel, error) {
@@ -57,7 +60,8 @@ func openTunnel(c tunnelConfig) (networkTunnel, error) {
 	if err != nil {
 		return nil, errors.New("Не удалось создать VPN-туннель")
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	observer := &wireUDPObserver{}
+	dev := device.NewDevice(tun, conn.NewDefaultBind(), observer.logger())
 	var ipc strings.Builder
 	fmt.Fprintf(&ipc, "private_key=%s\nreplace_peers=true\npublic_key=%s\nendpoint=%s\npersistent_keepalive_interval=%d\n", c.privateKey, c.publicKey, c.endpoint, c.keepalive)
 	if c.presharedKey != "" {
@@ -74,7 +78,13 @@ func openTunnel(c tunnelConfig) (networkTunnel, error) {
 		dev.Close()
 		return nil, errors.New("Не удалось запустить WireGuard")
 	}
-	w := &wireTunnel{dev: dev, net: network, connections: make(map[*trackedConn]struct{}), dnsServers: append([]netip.Addr(nil), c.dns...), dnsUDPSlots: make(chan struct{}, 16), dnsTCPSlots: make(chan struct{}, 16), dnsHedgeDelay: dnsTCPHedgeDelay, mtu: c.mtu}
+	endpoint, _ := netip.ParseAddrPort(c.endpoint)
+	w := &wireTunnel{
+		dev: dev, net: network, connections: make(map[*trackedConn]struct{}),
+		dnsServers: append([]netip.Addr(nil), c.dns...), dnsUDPSlots: make(chan struct{}, 16),
+		dnsTCPSlots: make(chan struct{}, 16), dnsHedgeDelay: dnsTCPHedgeDelay, mtu: c.mtu,
+		udpObserver: observer, udpIPv6: endpoint.Addr().Unmap().Is6(), startedAt: time.Now().UTC(),
+	}
 	for _, address := range c.addresses {
 		if address.Is4() {
 			w.hasV4 = true
