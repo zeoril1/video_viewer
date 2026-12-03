@@ -249,10 +249,23 @@ tr.flash-err {
 .vpn-status { min-height: 1.5em; margin-bottom: 0; color: var(--muted); overflow-wrap: anywhere; }
 .vpn-status.error { color: var(--error); }
 .vpn-status.success { color: var(--success); }
+.vpn-panel button:disabled { opacity: .5; cursor: default; }
+.vpn-check { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border-subtle); }
+.vpn-check h3 { margin: 0 0 12px; font-size: 17px; }
+.vpn-check h4 { margin-bottom: 8px; }
+.vpn-check-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.vpn-check-steps { display: grid; gap: 12px; padding-left: 24px; }
+.vpn-check-step { padding-left: 4px; overflow-wrap: anywhere; }
+.vpn-check-outcome { display: block; margin-top: 4px; font-size: 13px; color: var(--muted); }
+.vpn-check-step-ok .vpn-check-outcome { color: var(--success); }
+.vpn-check-step-error .vpn-check-outcome { color: var(--error); }
+.vpn-check-step p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+.vpn-check-traffic > div { grid-template-columns: 190px minmax(0, 1fr); }
 @media (max-width: 600px) {
   .vpn-panel { padding: 18px 16px; }
   .vpn-details > div { grid-template-columns: 1fr; gap: 2px; }
   .vpn-form button { justify-self: stretch; }
+  .vpn-check-actions { flex-direction: column; }
 }
 
 /* ---- Резервные прокси ---- */

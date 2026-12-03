@@ -25,13 +25,17 @@ type Status struct {
 }
 
 type Manager struct {
-	path   string
-	update sync.Mutex
-	mu     sync.RWMutex
-	tunnel networkTunnel
-	status Status
-	closed bool
-	open   func(tunnelConfig) (networkTunnel, error)
+	path         string
+	update       sync.Mutex
+	mu           sync.RWMutex
+	tunnel       networkTunnel
+	status       Status
+	closed       bool
+	open         func(tunnelConfig) (networkTunnel, error)
+	generation   uint64
+	checkRunning bool
+	checkCancel  context.CancelFunc
+	checkWG      sync.WaitGroup
 }
 
 func NewManager(path string) *Manager { return newManager(path, openTunnel) }
@@ -137,6 +141,10 @@ func (m *Manager) Replace(name string, data []byte) (Status, error) {
 	old := m.tunnel
 	m.tunnel = t
 	m.status = Status{Configured: true, Name: name, UpdatedAt: stamp, State: "ready"}
+	m.generation++
+	if m.checkCancel != nil {
+		m.checkCancel()
+	}
 	status := m.status
 	m.mu.Unlock()
 	if old != nil {
@@ -215,10 +223,15 @@ func (m *Manager) Close() {
 	defer m.update.Unlock()
 	m.mu.Lock()
 	m.closed = true
+	m.generation++
+	if m.checkCancel != nil {
+		m.checkCancel()
+	}
 	t := m.tunnel
 	m.tunnel = nil
 	m.mu.Unlock()
 	if t != nil {
 		t.Close()
 	}
+	m.checkWG.Wait()
 }

@@ -98,7 +98,13 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 		}
 	}()
 	var received atomic.Int32
+	imageBody := diagnosticPNG(t)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == diagnosticHost && r.URL.Path == diagnosticImagePath {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(imageBody)
+			return
+		}
 		received.Add(1)
 		w.Header().Set("Content-Type", "application/x-bittorrent")
 		_, _ = io.WriteString(w, "encrypted-torrent-metadata")
@@ -117,6 +123,8 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 	tlsServer := httptest.NewUnstartedServer(handler)
 	_ = tlsServer.Listener.Close()
 	tlsServer.Listener = tlsListener
+	certificate, roots := diagnosticTestCertificate(t)
+	tlsServer.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
 	tlsServer.StartTLS()
 	defer tlsServer.Close()
 
@@ -146,6 +154,16 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 	if received.Load() != 2 || dnsQueries.Load() == 0 {
 		t.Fatal("HTTP or destination DNS did not cross the encrypted tunnel")
 	}
+	// The diagnostic uses the same encrypted peer, fixed CDN hostname, real
+	// in-tunnel DNS and a locally trusted certificate with the actual CDN SNI.
+	// Ordinary host networking cannot reach this HTTP server's private netstack.
+	options := defaultDiagnosticOptions()
+	options.roots = roots
+	result, err := m.check(context.Background(), options)
+	if err != nil || !result.OK || !result.WireGuard.Available || result.WireGuard.LastHandshakeAt == nil || result.WireGuard.RXBytes == 0 || result.WireGuard.TXBytes == 0 {
+		t.Fatalf("encrypted VPN diagnostic failed: %s %v", result.Message, err)
+	}
+	assertCheckSteps(t, result, "ok", "ok", "ok", "ok")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	oldConnection, err := m.DialContext(ctx, "tcp", "torrent.test:80")
 	cancel()

@@ -31,6 +31,26 @@ func NewControlHandler(manager *Manager, authURL string, options ...ProxyControl
 		}
 		writeJSON(w, http.StatusOK, manager.Status())
 	})
+	mux.HandleFunc("POST /api/admin/vpn/check", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !auth.RequireAdmin(w, r) || !httpx.CheckOrigin(w, r) {
+			return
+		}
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"message": "Запрос с другого сайта запрещён"})
+			return
+		}
+		if r.URL.RawQuery != "" || r.ContentLength != 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "Проверка VPN не принимает адреса или параметры"})
+			return
+		}
+		result, err := manager.Check(r.Context())
+		if errors.Is(err, ErrCheckBusy) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"message": ErrCheckBusy.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	})
 	mux.HandleFunc("PUT /api/admin/vpn", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !auth.RequireAdmin(w, r) || !httpx.CheckOrigin(w, r) {

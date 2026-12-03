@@ -28,6 +28,11 @@ const vpnName = document.getElementById('vpn-name');
 const vpnUpdated = document.getElementById('vpn-updated');
 const vpnState = document.getElementById('vpn-state');
 const vpnStatusEl = document.getElementById('vpn-status');
+const vpnCheckButton = document.getElementById('vpn-check');
+const vpnCheckCancel = document.getElementById('vpn-check-cancel');
+const vpnCheckStatusEl = document.getElementById('vpn-check-status');
+const vpnCheckResults = document.getElementById('vpn-check-results');
+const vpnCheckSteps = document.getElementById('vpn-check-steps');
 const proxiesPanel = document.getElementById('proxies-panel');
 const proxiesForm = document.getElementById('proxies-form');
 const proxiesEnabled = document.getElementById('proxies-enabled');
@@ -56,6 +61,11 @@ let usersCount = 0;
 let vpnConfigured = false;
 let vpnSaving = false;
 let vpnOperation = 0;
+let vpnLoaded = false;
+let vpnAccessDenied = false;
+let vpnConfigUpdatedAt = '';
+let vpnConfigVersion = 0;
+let vpnCheckRequest = null;
 let proxiesData = null;
 let proxiesLoaded = false;
 let proxiesDirty = false;
@@ -87,6 +97,8 @@ async function init() {
     tabProxies.hidden = true;
     usersPanel.hidden = true;
     vpnPanel.hidden = true;
+    vpnAccessDenied = true;
+    updateVPNSubmit();
     proxiesPanel.hidden = true;
     proxiesAccessDenied = true;
     stopProxyPolling(true);
@@ -109,6 +121,9 @@ async function init() {
 }
 
 logoutBtn.addEventListener('click', async () => {
+  vpnAccessDenied = true;
+  cancelVPNCheck('Проверка отменена.');
+  updateVPNSubmit();
   proxiesAccessDenied = true;
   stopProxyPolling(true);
   await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
@@ -265,13 +280,26 @@ function vpnStatus(text, kind = '') {
 }
 
 function updateVPNSubmit() {
-  vpnFile.disabled = vpnSaving;
-  vpnSubmit.disabled = vpnSaving || !vpnFile.files || !vpnFile.files.length;
+  const busy = vpnSaving || !!vpnCheckRequest || vpnAccessDenied;
+  vpnFile.disabled = busy;
+  vpnSubmit.disabled = busy || !vpnFile.files || !vpnFile.files.length;
   vpnSubmit.textContent = vpnSaving ? 'Применяем конфиг…'
     : vpnConfigured ? 'Заменить конфиг' : 'Загрузить и применить';
+  vpnCheckButton.disabled = busy || !vpnLoaded || !vpnConfigured;
+  vpnCheckButton.textContent = vpnCheckRequest ? 'Проверяем VPN…' : 'Проверить VPN и постеры';
+  vpnCheckCancel.hidden = !vpnCheckRequest;
 }
 
 function renderVPN(data) {
+  const nextUpdatedAt = vpnConfigStamp(data.updated_at);
+  if (vpnLoaded && (vpnConfigured !== (data.configured === true) || vpnConfigUpdatedAt !== nextUpdatedAt)) {
+    vpnConfigVersion++;
+    clearVPNCheckResults();
+    if (vpnCheckRequest) cancelVPNCheck('Конфиг VPN изменился. Запустите проверку заново.');
+    else vpnCheckStatus('Конфиг VPN изменился. Запустите проверку заново.');
+  }
+  vpnLoaded = true;
+  vpnConfigUpdatedAt = nextUpdatedAt;
   vpnConfigured = data.configured === true;
   vpnName.textContent = vpnConfigured ? (data.name || 'Конфиг загружен') : 'Конфиг не загружен';
   const date = data.updated_at ? new Date(data.updated_at) : null;
@@ -291,7 +319,7 @@ async function vpnResponseError(response) {
 }
 
 async function loadVPN() {
-  if (vpnSaving) return;
+  if (vpnSaving || vpnAccessDenied) return;
   const operation = ++vpnOperation;
   vpnStatus('Загружаем состояние VPN…');
   try {
@@ -309,12 +337,14 @@ async function loadVPN() {
 vpnFile.addEventListener('change', () => { vpnStatus(''); updateVPNSubmit(); });
 vpnForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (vpnSaving) return;
+  if (vpnSaving || vpnCheckRequest || vpnAccessDenied) return;
   const file = vpnFile.files && vpnFile.files[0];
   if (!file) { vpnStatus('Выберите конфиг WireGuard (.conf).', 'error'); return; }
   if (!/\.conf$/i.test(file.name)) { vpnStatus('Выберите файл WireGuard с расширением .conf.', 'error'); return; }
   if (!file.size || file.size > 64 * 1024) { vpnStatus('Размер конфига должен быть от 1 байта до 64 КБ.', 'error'); return; }
   ++vpnOperation;
+  clearVPNCheckResults();
+  vpnCheckStatus('После замены конфига запустите проверку соединения заново.');
   vpnSaving = true;
   updateVPNSubmit();
   vpnStatus('Загружаем и применяем конфиг…');
@@ -329,6 +359,138 @@ vpnForm.addEventListener('submit', async (event) => {
     vpnStatus(data.message || (response.status === 202 ? 'Конфиг загружен и применяется.' : 'Конфиг загружен и применён.'), data.status === 'error' ? 'error' : 'success');
   } catch (error) { vpnStatus('Не удалось заменить конфиг: ' + error.message, 'error'); }
   finally { vpnSaving = false; updateVPNSubmit(); }
+});
+
+function vpnConfigStamp(value) {
+  // Keep the complete server revision, including RFC3339 nanoseconds.
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function vpnCheckStatus(text, kind = '') {
+  vpnCheckStatusEl.textContent = text;
+  vpnCheckStatusEl.className = 'vpn-status' + (kind ? ' ' + kind : '');
+}
+
+function clearVPNCheckResults() {
+  vpnCheckResults.hidden = true;
+  vpnCheckSteps.replaceChildren();
+  document.getElementById('vpn-check-wireguard').hidden = true;
+}
+
+function finishVPNCheck(request) {
+  clearTimeout(request.timeout);
+  if (vpnCheckRequest !== request) return;
+  vpnCheckRequest = null;
+  updateVPNSubmit();
+}
+
+function cancelVPNCheck(message = 'Проверка отменена. Можно запустить её снова.') {
+  const request = vpnCheckRequest;
+  if (!request) return;
+  finishVPNCheck(request);
+  if (request.controller) request.controller.abort();
+  clearVPNCheckResults();
+  vpnCheckStatus(message, request.timedOut ? 'error' : '');
+}
+
+function vpnTraffic(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  let bytes = Number(value), unit = 0;
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  const units = ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'];
+  while (bytes >= 1024 && unit < units.length - 1) { bytes /= 1024; unit++; }
+  return bytes.toLocaleString('ru-RU', { maximumFractionDigits: unit ? 1 : 0 }) + ' ' + units[unit];
+}
+
+function renderVPNCheck(data) {
+  if (!data || typeof data.ok !== 'boolean' || !Array.isArray(data.steps)) throw new Error('invalid-result');
+  const labels = { dns: 'Адрес сервера постеров (DNS)', tcp: 'Соединение с сервером (TCP)',
+    tls: 'Защищённое соединение (TLS)', http: 'Загрузка постера (HTTP)' };
+  const statuses = { ok: 'Успешно', error: 'Ошибка', skipped: 'Пропущено' };
+  vpnCheckSteps.replaceChildren();
+  for (const [id, title] of Object.entries(labels)) {
+    const step = data.steps.find(item => item && item.id === id) || {};
+    const status = Object.hasOwn(statuses, step.status) ? step.status : 'skipped';
+    const item = document.createElement('li');
+    item.className = 'vpn-check-step vpn-check-step-' + status;
+    const heading = document.createElement('strong');
+    heading.textContent = title;
+    item.appendChild(heading);
+    const outcome = document.createElement('span');
+    const duration = step.duration_ms === null || step.duration_ms === undefined ? NaN : Number(step.duration_ms);
+    outcome.className = 'vpn-check-outcome';
+    outcome.textContent = statuses[status] + (Number.isFinite(duration) && duration >= 0 ? ' · ' + Math.round(duration) + ' мс' : '');
+    item.appendChild(outcome);
+    const message = document.createElement('p');
+    message.textContent = typeof step.message === 'string' && step.message ? step.message : 'Этап не выполнен.';
+    item.appendChild(message);
+    vpnCheckSteps.appendChild(item);
+  }
+  document.getElementById('vpn-check-time').textContent = 'Проверено: ' + proxyDate(data.checked_at);
+  const wireguard = data.wireguard;
+  document.getElementById('vpn-check-wireguard').hidden = !wireguard;
+  if (wireguard) {
+    document.getElementById('vpn-check-wireguard-status').textContent = !wireguard.available ? 'Статистика WireGuard недоступна.'
+      : wireguard.last_handshake_at ? 'Последнее подтверждение связи WireGuard и счётчики трафика.' : 'Соединение с VPN-сервером ещё не зафиксировано.';
+    document.getElementById('vpn-check-handshake').textContent = wireguard.available ? proxyDate(wireguard.last_handshake_at) : '—';
+    document.getElementById('vpn-check-rx').textContent = wireguard.available ? vpnTraffic(wireguard.rx_bytes) : '—';
+    document.getElementById('vpn-check-tx').textContent = wireguard.available ? vpnTraffic(wireguard.tx_bytes) : '—';
+  }
+  vpnCheckResults.hidden = false;
+  const firstFailure = data.steps.find(step => step && Object.hasOwn(labels, step.id) && step.status === 'error');
+  const message = typeof data.message === 'string' && data.message ? data.message
+    : data.ok ? 'Постеры доступны через VPN.' : 'Проверка VPN не пройдена. Посмотрите результат этапов.';
+  vpnCheckStatus((!data.ok && firstFailure ? 'Ошибка на этапе «' + labels[firstFailure.id] + '». ' : '') + message, data.ok ? 'success' : 'error');
+}
+
+async function vpnCheckError(response) {
+  if (response.status === 401 || response.status === 403) {
+    return response.status === 401 ? 'Сессия истекла. Войдите в аккаунт снова.' : 'Нет доступа. Требуется роль администратора.';
+  }
+  try {
+    const data = JSON.parse(await response.text());
+    if (typeof data.message === 'string' && data.message) return data.message;
+  } catch (error) {}
+  return 'Сервер не смог выполнить проверку (код ' + response.status + ').';
+}
+
+vpnCheckCancel.addEventListener('click', () => cancelVPNCheck());
+vpnCheckButton.addEventListener('click', async () => {
+  if (vpnSaving || vpnCheckRequest || vpnAccessDenied || !vpnLoaded || !vpnConfigured) return;
+  ++vpnOperation;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const request = { controller, version: vpnConfigVersion, configUpdatedAt: vpnConfigUpdatedAt, timeout: null, timedOut: false };
+  vpnCheckRequest = request;
+  clearVPNCheckResults();
+  vpnCheckStatus('Проверяем VPN и загрузку постера. Обычно это занимает не больше 25 секунд…');
+  updateVPNSubmit();
+  request.timeout = setTimeout(() => {
+    if (vpnCheckRequest !== request) return;
+    request.timedOut = true;
+    cancelVPNCheck('Сервер не ответил за 35 секунд. Проверка остановлена. Повторите попытку.');
+  }, 35000);
+  try {
+    const response = await fetch('/api/admin/vpn/check', { method: 'POST', signal: controller && controller.signal });
+    if (vpnCheckRequest !== request) return;
+    if (!response.ok) {
+      const message = await vpnCheckError(response);
+      if (vpnCheckRequest === request) {
+        if (response.status === 401 || response.status === 403) vpnAccessDenied = true;
+        vpnCheckStatus(message, 'error');
+      }
+      return;
+    }
+    const data = await response.json();
+    if (vpnCheckRequest !== request) return;
+    if (request.version !== vpnConfigVersion || request.configUpdatedAt !== vpnConfigUpdatedAt ||
+      vpnConfigStamp(data.config_updated_at) !== vpnConfigUpdatedAt) {
+      vpnCheckStatus('Конфиг VPN изменился во время проверки. Обновите статус и запустите проверку заново.', 'error');
+      return;
+    }
+    renderVPNCheck(data);
+  } catch (error) {
+    if (vpnCheckRequest === request) vpnCheckStatus('Не удалось получить результат проверки. Проверьте соединение с сервером и повторите попытку.', 'error');
+  } finally { finishVPNCheck(request); }
 });
 
 // ---- Резервные прокси ----

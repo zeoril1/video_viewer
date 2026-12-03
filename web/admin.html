@@ -6,7 +6,7 @@
   <title>Админ-панель — Кинотека</title>
   <script src="theme.js?v=1"></script>
   <link rel="stylesheet" href="style.css?v=17" />
-  <link rel="stylesheet" href="admin.css?v=8" />
+  <link rel="stylesheet" href="admin.css?v=9" />
   <link rel="stylesheet" href="storage.css?v=2" />
   <link rel="stylesheet" href="redesign.css?v=3" />
 </head>
@@ -67,6 +67,29 @@
         <button id="vpn-submit" class="auth-btn auth-btn-primary" type="submit" disabled>Загрузить и применить</button>
       </form>
       <p id="vpn-status" class="vpn-status" role="status" aria-live="polite"></p>
+      <div class="vpn-check">
+        <h3 id="vpn-check-heading">Проверка соединения</h3>
+        <p class="storage-note">«Конфиг применён» означает, что настройки загружены. Это ещё не подтверждает доступность постеров. Проверка обращается к image.tmdb.org только через VPN и занимает до 25 секунд.</p>
+        <div class="vpn-check-actions">
+          <button id="vpn-check" class="auth-btn auth-btn-primary" type="button" disabled>Проверить VPN и постеры</button>
+          <button id="vpn-check-cancel" class="auth-btn" type="button" hidden>Отменить проверку</button>
+        </div>
+        <p id="vpn-check-status" class="vpn-status" role="status" aria-live="polite"></p>
+        <section id="vpn-check-results" aria-labelledby="vpn-check-results-heading" hidden>
+          <h3 id="vpn-check-results-heading">Результаты проверки</h3>
+          <p id="vpn-check-time" class="storage-note"></p>
+          <ol id="vpn-check-steps" class="vpn-check-steps"></ol>
+          <div id="vpn-check-wireguard" hidden>
+            <h4>Связь WireGuard</h4>
+            <p id="vpn-check-wireguard-status" class="storage-note"></p>
+            <dl class="vpn-details vpn-check-traffic">
+              <div><dt>Последнее соединение</dt><dd id="vpn-check-handshake">—</dd></div>
+              <div><dt>Получено</dt><dd id="vpn-check-rx">—</dd></div>
+              <div><dt>Отправлено</dt><dd id="vpn-check-tx">—</dd></div>
+            </dl>
+          </div>
+        </section>
+      </div>
     </section>
 
     <section id="proxies-panel" class="proxies-panel" aria-labelledby="proxies-heading" hidden>
@@ -197,6 +220,6 @@
     </div>
   </main>
 
-  <script src="admin.js?v=8"></script>
+  <script src="admin.js?v=9"></script>
 </body>
 </html>

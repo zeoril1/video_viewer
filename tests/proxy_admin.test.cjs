@@ -355,6 +355,6 @@ test('HTML exposes integer latency constraints, HTTPS measurement and explicit s
   assert.match(html, /Измеряется задержка HTTPS-запроса через сервер\. Всё выше порога исключается из списка и резерва/);
   assert.match(html, /0 — без ограничения/);
   assert.match(html, /id="proxies-add-subscription"[^>]+type="button"/);
-  assert.match(html, /admin\.css\?v=8/);
-  assert.match(html, /admin\.js\?v=8/);
+  assert.match(html, /admin\.css\?v=9/);
+  assert.match(html, /admin\.js\?v=9/);
 });
