@@ -29,10 +29,11 @@ const diagnosticMaxImageBytes = 128 << 10
 var ErrCheckBusy = errors.New("Проверка VPN уже выполняется. Дождитесь её завершения")
 
 type VPNCheckStep struct {
-	ID         string `json:"id"`
-	Status     string `json:"status"`
-	Message    string `json:"message"`
-	DurationMS int64  `json:"duration_ms"`
+	ID         string           `json:"id"`
+	Status     string           `json:"status"`
+	Message    string           `json:"message"`
+	DurationMS int64            `json:"duration_ms"`
+	TLS        *TLSCheckTraffic `json:"tls,omitempty"`
 }
 
 type WireGuardDiagnostics struct {
@@ -63,7 +64,9 @@ type diagnosticOptions struct {
 }
 
 func defaultDiagnosticOptions() diagnosticOptions {
-	return diagnosticOptions{overall: 25 * time.Second, connect: 5 * time.Second, tls: 5 * time.Second, http: 8 * time.Second}
+	// HTTPS posters use the catalog's standard HTTP transport: its TLS timeout
+	// is 10 seconds, in addition to the catalog's 15-second total request limit.
+	return diagnosticOptions{overall: 25 * time.Second, connect: 5 * time.Second, tls: 10 * time.Second, http: 8 * time.Second}
 }
 
 // Check tests only the currently loaded WireGuard tunnel. It deliberately does
@@ -162,16 +165,21 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	pass(1, started, "TCP-соединение с сервером постеров установлено через VPN")
-	tlsCtx, cancelTLS := context.WithTimeout(ctx, min(options.tls, 5*time.Second))
+	tlsCtx, cancelTLS := context.WithTimeout(ctx, min(options.tls, 10*time.Second))
 	defer cancelTLS()
 	started = time.Now()
 	setDiagnosticDeadline(conn, tlsCtx)
-	secured := tls.Client(conn, &tls.Config{ServerName: diagnosticHost, RootCAs: options.roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
+	traffic := &diagnosticTLSConn{Conn: conn}
+	secured := tls.Client(traffic, &tls.Config{ServerName: diagnosticHost, RootCAs: options.roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
 	if err := secured.HandshakeContext(tlsCtx); err != nil {
 		fail(2, started, err)
+		result.Steps[2].TLS = traffic.snapshot(false)
+		result.Steps[2].Message += result.Steps[2].TLS.description()
+		result.Message = "Проверка VPN не пройдена: " + result.Steps[2].Message
 		return result, nil
 	}
 	pass(2, started, "Защищённое TLS-соединение установлено, сертификат сервера проверен")
+	result.Steps[2].TLS = traffic.snapshot(true)
 	httpCtx, cancelHTTP := context.WithTimeout(ctx, min(options.http, 8*time.Second))
 	defer cancelHTTP()
 	started = time.Now()
@@ -265,16 +273,6 @@ func dialDiagnosticAddresses(ctx context.Context, tunnel networkTunnel, addresse
 	return nil, firstErr
 }
 
-func (w *wireTunnel) LookupContextHost(ctx context.Context, host string) ([]string, error) {
-	w.mu.Lock()
-	closed := w.closed
-	w.mu.Unlock()
-	if closed {
-		return nil, net.ErrClosed
-	}
-	return w.net.LookupContextHost(ctx, host)
-}
-
 func (w *wireTunnel) WireGuardDiagnostics() WireGuardDiagnostics {
 	w.mu.Lock()
 	closed := w.closed
@@ -361,7 +359,7 @@ func diagnosticError(stage string, err error) string {
 		case "tcp":
 			return "DNS и TCP не уложились в лимит подключения 5 секунд"
 		case "tls":
-			return "TLS-соединение через VPN не установлено за 5 секунд"
+			return "TLS-соединение через VPN не установлено за отведённое время (до 10 секунд)"
 		default:
 			return "Сервер не передал полный постер за отведённое время"
 		}

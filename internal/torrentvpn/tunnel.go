@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -23,12 +25,18 @@ type networkTunnel interface {
 }
 
 type wireTunnel struct {
-	dev         *device.Device
-	net         *netstack.Net
-	transport   *http.Transport
-	mu          sync.Mutex
-	closed      bool
-	connections map[*trackedConn]struct{}
+	dev           *device.Device
+	net           *netstack.Net
+	transport     *http.Transport
+	mu            sync.Mutex
+	closed        bool
+	connections   map[*trackedConn]struct{}
+	dnsServers    []netip.Addr
+	hasV4, hasV6  bool
+	dnsUDPSlots   chan struct{}
+	dnsTCPSlots   chan struct{}
+	dnsCursor     atomic.Uint64
+	dnsHedgeDelay time.Duration
 }
 
 func openTunnel(c tunnelConfig) (networkTunnel, error) {
@@ -44,7 +52,7 @@ func openTunnel(c tunnelConfig) (networkTunnel, error) {
 		}
 		c.endpoint = net.JoinHostPort(ips[0].String(), port)
 	}
-	tun, network, err := netstack.CreateNetTUN(c.addresses, c.dns, c.mtu)
+	tun, network, err := netstack.CreateNetTUN(c.addresses, nil, c.mtu)
 	if err != nil {
 		return nil, errors.New("Не удалось создать VPN-туннель")
 	}
@@ -65,7 +73,14 @@ func openTunnel(c tunnelConfig) (networkTunnel, error) {
 		dev.Close()
 		return nil, errors.New("Не удалось запустить WireGuard")
 	}
-	w := &wireTunnel{dev: dev, net: network, connections: make(map[*trackedConn]struct{})}
+	w := &wireTunnel{dev: dev, net: network, connections: make(map[*trackedConn]struct{}), dnsServers: append([]netip.Addr(nil), c.dns...), dnsUDPSlots: make(chan struct{}, 16), dnsTCPSlots: make(chan struct{}, 16), dnsHedgeDelay: dnsTCPHedgeDelay}
+	for _, address := range c.addresses {
+		if address.Is4() {
+			w.hasV4 = true
+		} else if address.Is6() {
+			w.hasV6 = true
+		}
+	}
 	w.transport = &http.Transport{Proxy: nil, DialContext: w.DialContext,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout: 30 * time.Second, MaxIdleConns: 16, MaxConnsPerHost: 8, ForceAttemptHTTP2: true}
@@ -84,10 +99,60 @@ func (w *wireTunnel) DialContext(ctx context.Context, network, address string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	c, err := w.net.DialContext(ctx, network, address)
+	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("invalid TCP port")
+	}
+	addresses, err := w.lookupContextHost(ctx, host, network != "tcp6", network != "tcp4")
+	if err != nil {
+		return nil, err
+	}
+	var filtered []string
+	for _, text := range addresses {
+		ip, err := netip.ParseAddr(text)
+		if err == nil && (network == "tcp" || network == "tcp4" && ip.Is4() || network == "tcp6" && ip.Is6()) {
+			filtered = append(filtered, text)
+		}
+	}
+	var c net.Conn
+	var firstErr error
+	for i, text := range filtered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		deadline, _ := ctx.Deadline()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		slice := remaining / time.Duration(len(filtered)-i)
+		if slice < 2*time.Second {
+			slice = min(remaining, 2*time.Second)
+		}
+		attempt, cancel := context.WithTimeout(ctx, slice)
+		c, err = w.net.DialContext(attempt, network, net.JoinHostPort(text, portText))
+		cancel()
+		if err == nil {
+			break
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if c == nil {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, &net.OpError{Op: "dial", Err: errors.New("no suitable VPN address")}
+	}
+	return w.trackConnection(c)
+}
+
+func (w *wireTunnel) trackConnection(c net.Conn) (net.Conn, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
