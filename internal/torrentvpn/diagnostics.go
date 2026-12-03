@@ -39,6 +39,7 @@ type VPNCheckStep struct {
 
 type WireGuardDiagnostics struct {
 	Available       bool       `json:"available"`
+	MTU             int        `json:"mtu,omitempty"`
 	LastHandshakeAt *time.Time `json:"last_handshake_at,omitempty"`
 	RXBytes         uint64     `json:"rx_bytes"`
 	TXBytes         uint64     `json:"tx_bytes"`
@@ -111,6 +112,8 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		} else if m.generation != generation {
 			result.OK = false
 			result.Message = "Конфиг VPN изменился во время проверки. Запустите проверку заново"
+		} else if result.WireGuard.MTU > 0 {
+			result.Message += fmt.Sprintf(" MTU туннеля: %d.", result.WireGuard.MTU)
 		}
 		m.checkRunning = false
 		m.checkCancel = nil
@@ -177,7 +180,7 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		result.Steps[2].TLS = traffic
 		result.Steps[2].Message += result.Steps[2].TLS.description()
 		result.Message = "Проверка VPN не пройдена: " + result.Steps[2].Message
-		// Only a silent timed-out handshake is eligible. Retry the SAME CDN IP
+		// A timed-out handshake (including a partial response) is eligible. Retry the SAME CDN IP
 		// with the same TLS settings; only plaintext ClientHello record framing
 		// changes. A certificate error never triggers this comparison.
 		if !eligibleTLSComparison(ctx, tlsErr, traffic) {
@@ -335,9 +338,11 @@ func (w *wireTunnel) WireGuardDiagnostics() WireGuardDiagnostics {
 	}
 	state, err := w.dev.IpcGet()
 	if err != nil {
-		return WireGuardDiagnostics{}
+		return WireGuardDiagnostics{MTU: w.mtu}
 	}
-	return parseWireGuardDiagnostics(state)
+	stats := parseWireGuardDiagnostics(state)
+	stats.MTU = w.mtu
+	return stats
 }
 
 // The raw IPC contains private keys. Whitelist exactly these counters/times;

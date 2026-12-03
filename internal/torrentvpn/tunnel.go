@@ -37,6 +37,7 @@ type wireTunnel struct {
 	dnsTCPSlots   chan struct{}
 	dnsCursor     atomic.Uint64
 	dnsHedgeDelay time.Duration
+	mtu           int
 }
 
 func openTunnel(c tunnelConfig) (networkTunnel, error) {
@@ -73,7 +74,7 @@ func openTunnel(c tunnelConfig) (networkTunnel, error) {
 		dev.Close()
 		return nil, errors.New("Не удалось запустить WireGuard")
 	}
-	w := &wireTunnel{dev: dev, net: network, connections: make(map[*trackedConn]struct{}), dnsServers: append([]netip.Addr(nil), c.dns...), dnsUDPSlots: make(chan struct{}, 16), dnsTCPSlots: make(chan struct{}, 16), dnsHedgeDelay: dnsTCPHedgeDelay}
+	w := &wireTunnel{dev: dev, net: network, connections: make(map[*trackedConn]struct{}), dnsServers: append([]netip.Addr(nil), c.dns...), dnsUDPSlots: make(chan struct{}, 16), dnsTCPSlots: make(chan struct{}, 16), dnsHedgeDelay: dnsTCPHedgeDelay, mtu: c.mtu}
 	for _, address := range c.addresses {
 		if address.Is4() {
 			w.hasV4 = true

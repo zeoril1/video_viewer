@@ -104,8 +104,8 @@ func parseConfig(data []byte) (tunnelConfig, error) {
 			}
 		case "interface.mtu":
 			mtu, err := strconv.Atoi(value)
-			if err != nil || mtu < 1280 || mtu > 9000 {
-				return c, errors.New("MTU должен быть числом от 1280 до 9000")
+			if err != nil {
+				return c, errors.New("MTU должен быть целым числом")
 			}
 			c.mtu = mtu
 		case "interface.listenport":
@@ -144,6 +144,18 @@ func parseConfig(data []byte) (tunnelConfig, error) {
 	}
 	if c.privateKey == "" || c.publicKey == "" || c.endpoint == "" || len(c.addresses) == 0 {
 		return c, errors.New("Нужны PrivateKey, Address, PublicKey и Endpoint")
+	}
+	// Address can follow MTU or occur on several lines. IPv6 needs at least
+	// 1280 bytes; IPv4-only tunnels may use a smaller MTU without changing it.
+	minimumMTU := 576
+	for _, ip := range c.addresses {
+		if ip.Is6() {
+			minimumMTU = 1280
+			break
+		}
+	}
+	if c.mtu < minimumMTU || c.mtu > 9000 {
+		return c, errors.New("MTU должен быть числом от " + strconv.Itoa(minimumMTU) + " до 9000")
 	}
 	v4, v6 := false, false
 	for _, p := range c.allowed {

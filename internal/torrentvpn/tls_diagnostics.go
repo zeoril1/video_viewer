@@ -1,6 +1,8 @@
 package torrentvpn
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
@@ -16,10 +18,12 @@ type TLSCheckTraffic struct {
 
 type diagnosticTLSConn struct {
 	net.Conn
-	sent     atomic.Int64
-	received atomic.Int64
-	pending  atomic.Uint32
-	failed   atomic.Uint32
+	ctx           context.Context
+	sent          atomic.Int64
+	received      atomic.Int64
+	pending       atomic.Uint32
+	failed        atomic.Uint32
+	firstTerminal atomic.Uint32
 }
 
 func (c *diagnosticTLSConn) Read(p []byte) (int, error) {
@@ -28,7 +32,7 @@ func (c *diagnosticTLSConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.received.Add(int64(n))
 	if err != nil {
-		c.failed.Store(1)
+		c.recordFailure(1, err)
 	}
 	c.pending.Store(0)
 	return n, err
@@ -40,10 +44,21 @@ func (c *diagnosticTLSConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	c.sent.Add(int64(n))
 	if err != nil {
-		c.failed.Store(2)
+		c.recordFailure(2, err)
 	}
 	c.pending.Store(0)
 	return n, err
+}
+
+func (c *diagnosticTLSConn) recordFailure(operation uint32, err error) {
+	c.failed.Store(operation)
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() || c.ctx != nil && c.ctx.Err() != nil {
+		// HandshakeContext can close the socket before its deadline fires, so
+		// the original read may report EOF/closed instead of a timeout. Keep
+		// that terminal operation when TLS later flushes a buffered CCS/alert.
+		c.firstTerminal.CompareAndSwap(0, operation)
+	}
 }
 
 func (c *diagnosticTLSConn) snapshot(complete bool) *TLSCheckTraffic {
@@ -51,7 +66,10 @@ func (c *diagnosticTLSConn) snapshot(complete bool) *TLSCheckTraffic {
 	if complete {
 		phase = "complete"
 	} else {
-		operation := c.pending.Load()
+		operation := c.firstTerminal.Load()
+		if operation == 0 {
+			operation = c.pending.Load()
+		}
 		if operation == 0 {
 			operation = c.failed.Load()
 		}

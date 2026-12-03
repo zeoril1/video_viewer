@@ -23,6 +23,15 @@ type diagnosticBufferedConn struct {
 func (c *diagnosticBufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
 func TestTLSComparisonPinsOriginAndDoesNotReportProductionHealthy(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(map[bool]string{false: "silent", true: "partial"}[partial], func(t *testing.T) {
+			testTLSComparisonPinnedOrigin(t, partial)
+		})
+	}
+}
+
+func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
+	t.Helper()
 	certificate, roots := diagnosticTestCertificate(t)
 	poster := diagnosticPNG(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -47,6 +56,9 @@ func TestTLSComparisonPinsOriginAndDoesNotReportProductionHealthy(t *testing.T) 
 					return
 				}
 				if int(header[3])<<8|int(header[4]) > diagnosticTLSFragmentPayload {
+					if partial {
+						_, _ = conn.Write([]byte{22, 3, 3})
+					}
 					_, _ = io.Copy(io.Discard, reader)
 					return
 				}
@@ -75,6 +87,7 @@ func TestTLSComparisonPinsOriginAndDoesNotReportProductionHealthy(t *testing.T) 
 	var mu sync.Mutex
 	var destinations []string
 	tunnel := &diagnosticTestTunnel{
+		stats: WireGuardDiagnostics{MTU: 1200},
 		lookup: func(context.Context, string) ([]string, error) {
 			lookupCalls.Add(1)
 			return []string{"203.0.113.19"}, nil
@@ -95,12 +108,18 @@ func TestTLSComparisonPinsOriginAndDoesNotReportProductionHealthy(t *testing.T) 
 		t.Fatalf("comparison claimed ordinary posters healthy: %v", err)
 	}
 	assertCheckSteps(t, result, "ok", "ok", "error", "ok")
+	if partial && result.Steps[2].TLS.ReceivedBytes != 3 {
+		t.Fatal("partial response was not recorded")
+	}
 	comparison := result.Steps[2].Comparison
 	if comparison == nil || comparison.Status != "ok" || !comparison.Fragmented || comparison.Traffic == nil || comparison.Traffic.Phase != "complete" || comparison.Traffic.ReceivedBytes <= 0 {
 		t.Fatalf("missing successful comparison: %#v", comparison)
 	}
 	if !strings.Contains(result.Message, "только с разбиением") {
 		t.Fatal("ordinary failure was concealed")
+	}
+	if result.WireGuard.MTU != 1200 || !strings.Contains(result.Message, "MTU туннеля: 1200") {
+		t.Fatal("applied MTU is missing from the diagnostic result")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -121,6 +140,7 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 	}
 	defer listener.Close()
 	done := make(chan struct{})
+	helloSeen := make(chan struct{})
 	go func() {
 		defer close(done)
 		conn, err := listener.Accept()
@@ -129,6 +149,11 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		buffer := make([]byte, 4096)
+		if _, err := conn.Read(buffer); err != nil {
+			return
+		}
+		close(helloSeen)
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 	var dials atomic.Int32
@@ -140,15 +165,41 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 		},
 	}
 	m := newDiagnosticTestManager(t, tunnel)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	result, err := m.Check(ctx)
-	if err != nil || result.OK || result.Steps[2].Comparison != nil || dials.Load() != 1 {
-		t.Fatal("cancelled diagnostic started an extra connection")
+	resultCh := make(chan VPNCheckResult, 1)
+	go func() { result, _ := m.Check(ctx); resultCh <- result }()
+	select {
+	case <-helloSeen:
+	case <-time.After(time.Second):
+		t.Fatal("TLS did not start before cancellation")
+	}
+	cancel()
+	var result VPNCheckResult
+	select {
+	case result = <-resultCh:
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not stop TLS")
+	}
+	if result.OK || result.Steps[2].Comparison != nil || dials.Load() != 1 {
+		t.Fatalf("cancelled diagnostic started an extra connection: dials=%d", dials.Load())
 	}
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("cancelled TLS socket leaked")
+	}
+}
+
+type deadlineNotificationDelayed struct{ context.Context }
+
+func (deadlineNotificationDelayed) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Second), true
+}
+
+func TestTLSComparisonRespectsDeadlineBeforeCancellationNotification(t *testing.T) {
+	ctx := deadlineNotificationDelayed{Context: context.Background()}
+	if eligibleTLSComparison(ctx, context.DeadlineExceeded, &TLSCheckTraffic{SentBytes: 1527, ReceivedBytes: 1368}) {
+		t.Fatal("expired overall deadline allowed another comparison before its cancellation notification")
 	}
 }

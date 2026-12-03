@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"time"
 )
 
 // Comparison is a diagnostic experiment, never a change to the download path.
@@ -19,7 +20,7 @@ type TLSCheckComparison struct {
 
 func diagnosticHandshake(ctx context.Context, conn net.Conn, roots *x509.CertPool, fragment bool) (*tls.Conn, *TLSCheckTraffic, bool, error) {
 	setDiagnosticDeadline(conn, ctx)
-	traffic := &diagnosticTLSConn{Conn: conn}
+	traffic := &diagnosticTLSConn{Conn: conn, ctx: ctx}
 	var connection net.Conn = traffic
 	var framed *diagnosticTLSFragmentConn
 	if fragment {
@@ -32,7 +33,10 @@ func diagnosticHandshake(ctx context.Context, conn net.Conn, roots *x509.CertPoo
 }
 
 func eligibleTLSComparison(ctx context.Context, err error, traffic *TLSCheckTraffic) bool {
-	if ctx.Err() != nil || traffic == nil || traffic.SentBytes <= 0 || traffic.ReceivedBytes != 0 {
+	if ctx.Err() != nil || traffic == nil || traffic.SentBytes <= 0 {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return false
 	}
 	var timeout net.Error

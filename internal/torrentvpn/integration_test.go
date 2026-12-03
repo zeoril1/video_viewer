@@ -32,6 +32,13 @@ import (
 // HTTP/DNS servers exist only inside the other peer's userspace network: ordinary
 // host networking cannot reach them. It covers both HTTP proxy and HTTPS CONNECT.
 func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
+	for _, mtu := range []int{1420, 1200} {
+		t.Run(strconv.Itoa(mtu), func(t *testing.T) { testWireGuardProxyInsideTunnel(t, mtu) })
+	}
+}
+
+func testWireGuardProxyInsideTunnel(t *testing.T, clientMTU int) {
+	t.Helper()
 	clientKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +136,7 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 	tlsServer.StartTLS()
 	defer tlsServer.Close()
 
-	config := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.44.0.1/32\nDNS=10.44.0.2\n[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:%d\nAllowedIPs=0.0.0.0/0\n", base64.StdEncoding.EncodeToString(clientKey.Bytes()), base64.StdEncoding.EncodeToString(serverKey.PublicKey().Bytes()), port)
+	config := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.44.0.1/32\nDNS=10.44.0.2\nMTU=%d\n[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:%d\nAllowedIPs=0.0.0.0/0\n", base64.StdEncoding.EncodeToString(clientKey.Bytes()), clientMTU, base64.StdEncoding.EncodeToString(serverKey.PublicKey().Bytes()), port)
 	m := NewManager(filepath.Join(t.TempDir(), "wg0.conf"))
 	defer m.Close()
 	if _, err := m.Replace("loopback.conf", []byte(config)); err != nil {
@@ -161,7 +168,7 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 	options := defaultDiagnosticOptions()
 	options.roots = roots
 	result, err := m.check(context.Background(), options)
-	if err != nil || !result.OK || !result.WireGuard.Available || result.WireGuard.LastHandshakeAt == nil || result.WireGuard.RXBytes == 0 || result.WireGuard.TXBytes == 0 {
+	if err != nil || !result.OK || !result.WireGuard.Available || result.WireGuard.MTU != clientMTU || result.WireGuard.LastHandshakeAt == nil || result.WireGuard.RXBytes == 0 || result.WireGuard.TXBytes == 0 {
 		t.Fatalf("encrypted VPN diagnostic failed: %s %v", result.Message, err)
 	}
 	assertCheckSteps(t, result, "ok", "ok", "ok", "ok")

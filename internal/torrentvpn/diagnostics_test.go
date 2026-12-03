@@ -193,6 +193,9 @@ func TestVPNCheckStageFailuresAreSanitized(t *testing.T) {
 				want = []string{"ok", "ok", "error", "skipped"}
 			}
 			assertCheckSteps(t, result, want...)
+			if stage == "tls" && result.Steps[2].Comparison != nil {
+				t.Fatal("certificate verification failure triggered TLS retry")
+			}
 			data, _ := json.Marshal(result)
 			if strings.Contains(string(data), "secret") || strings.Contains(string(data), "private-key") || strings.Contains(string(data), "endpoint=") {
 				t.Fatal("raw stage error leaked")
