@@ -106,9 +106,21 @@ func testWireGuardProxyInsideTunnel(t *testing.T, clientMTU int) {
 		}
 	}()
 	var received atomic.Int32
+	var posterUnavailable atomic.Bool
 	imageBody := diagnosticPNG(t)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == httpsControlHost && r.URL.Path == httpsControlPath {
+			if r.TLS == nil || r.TLS.ServerName != httpsControlHost {
+				t.Error("HTTPS control did not use its own verified TLS origin")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Host == diagnosticHost && r.URL.Path == diagnosticImagePath {
+			if posterUnavailable.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(imageBody)
 			return
@@ -131,7 +143,7 @@ func testWireGuardProxyInsideTunnel(t *testing.T, clientMTU int) {
 	tlsServer := httptest.NewUnstartedServer(handler)
 	_ = tlsServer.Listener.Close()
 	tlsServer.Listener = tlsListener
-	certificate, roots := diagnosticTestCertificate(t)
+	certificate, roots := diagnosticTestCertificate(t, httpsControlHost)
 	tlsServer.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
 	tlsServer.StartTLS()
 	defer tlsServer.Close()
@@ -178,7 +190,17 @@ func testWireGuardProxyInsideTunnel(t *testing.T, clientMTU int) {
 	if result.UDP.Namespace != nil && result.UDP.Namespace.Received == 0 {
 		t.Fatal("Linux UDP counters did not record received WireGuard datagrams")
 	}
+	if result.HTTPSControl == nil || !result.HTTPSControl.OK || result.HTTPSControl.TLS == nil || result.HTTPSControl.TLS.ReceivedBytes == 0 {
+		t.Fatalf("independent HTTPS control did not pass through the same WireGuard tunnel: %#v", result.HTTPSControl)
+	}
 	assertCheckSteps(t, result, "ok", "ok", "ok", "ok")
+	posterUnavailable.Store(true)
+	failedPoster, err := m.check(context.Background(), options)
+	posterUnavailable.Store(false)
+	if err != nil || failedPoster.OK || failedPoster.HTTPSControl == nil || !failedPoster.HTTPSControl.OK {
+		t.Fatal("a successful HTTPS control replaced the failed poster result")
+	}
+	assertCheckSteps(t, failedPoster, "ok", "ok", "ok", "error")
 	// The comparison preserves the same verified TLS and image request inside
 	// the encrypted peer; only the first ClientHello record framing changes.
 	fragmentCtx, cancelFragment := context.WithTimeout(context.Background(), 5*time.Second)

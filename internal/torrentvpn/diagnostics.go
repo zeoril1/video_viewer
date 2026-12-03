@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,6 +54,7 @@ type VPNCheckResult struct {
 	Steps           []VPNCheckStep       `json:"steps"`
 	WireGuard       WireGuardDiagnostics `json:"wireguard"`
 	UDP             *vpnUDPCheck         `json:"udp,omitempty"`
+	HTTPSControl    *HTTPSControlResult  `json:"https_control,omitempty"`
 }
 
 // Optional capabilities keep the normal proxy interface and its fakes small.
@@ -118,11 +120,16 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		m.mu.Lock()
 		if m.closed {
 			result.OK = false
+			result.HTTPSControl = nil
 			result.Message = "Сервис VPN остановлен. Проверка прервана"
 		} else if m.generation != generation {
 			result.OK = false
+			result.HTTPSControl = nil
 			result.Message = "Конфиг VPN изменился во время проверки. Запустите проверку заново"
 		} else {
+			if result.HTTPSControl != nil {
+				result.Message += "\nКонтроль HTTPS через тот же VPN (" + httpsControlHost + "). " + result.HTTPSControl.Message
+			}
 			if result.WireGuard.MTU > 0 {
 				result.Message += fmt.Sprintf(" MTU туннеля: %d.", result.WireGuard.MTU)
 			}
@@ -144,6 +151,34 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	if !ok {
 		result.Message = "Эта версия VPN-сервиса не поддерживает пошаговую проверку"
 		return result, nil
+	}
+	var controlReady <-chan struct{}
+	var startControl func()
+	if observeUDP {
+		ready := make(chan struct{})
+		start := make(chan struct{})
+		finished := make(chan HTTPSControlResult, 1)
+		controlReady = ready
+		startControl = sync.OnceFunc(func() { close(start) })
+		go func() {
+			probe, control := prepareHTTPSControl(ctx, tunnel, resolver, options)
+			close(ready)
+			if probe != nil {
+				select {
+				case <-start:
+					control = probe.run(ctx, options)
+				case <-ctx.Done():
+					control.Message = "Контрольная проверка отменена"
+				}
+				probe.Close()
+			}
+			finished <- control
+		}()
+		defer func() {
+			startControl()
+			control := <-finished
+			result.HTTPSControl = &control
+		}()
 	}
 	fail := func(index int, started time.Time, err error) {
 		result.Steps[index].Status = "error"
@@ -185,8 +220,17 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	pass(1, started, "TCP-соединение с сервером постеров установлено через VPN")
+	if controlReady != nil {
+		select {
+		case <-controlReady:
+		case <-ctx.Done():
+		}
+	}
 	comparisonResult, closeComparison := startTLSComparison(ctx, tunnel, destination, options)
 	defer closeComparison()
+	if startControl != nil {
+		startControl()
+	}
 	tlsCtx, cancelTLS := context.WithTimeout(ctx, min(options.tls, 10*time.Second))
 	defer cancelTLS()
 	started = time.Now()
