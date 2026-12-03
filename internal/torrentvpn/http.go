@@ -21,6 +21,9 @@ func NewControlHandler(manager *Manager, authURL string, options ...ProxyControl
 		proxyOptions = options[0]
 	}
 	registerProxyAdmin(mux, auth, manager, proxyOptions)
+	if rt, ok := proxyOptions.Router.(http.RoundTripper); ok {
+		mux.Handle("GET "+httpx.PosterFetchPath, newPosterFetchHandler(rt))
+	}
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})

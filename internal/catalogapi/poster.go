@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,33 +15,11 @@ import (
 )
 
 const (
-	posterMaxBytes     = 4 << 20
+	posterMaxBytes     = httpx.PosterMaxBytes
 	posterCacheBytes   = 32 << 20
 	posterCacheEntries = 512
 	posterTTL          = 24 * time.Hour
 )
-
-var tmdbPosterPath = regexp.MustCompile(`^/t/p/(w92|w154|w185|w342|w500|w780|original)/[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$`)
-var imdbPosterPath = regexp.MustCompile(`^/images/[a-zA-Z0-9_@.,!()/+-]+\.(jpg|jpeg|png|webp)$`)
-
-func allowedPosterURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil || len(raw) > 2048 || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" {
-		return nil, fmt.Errorf("invalid poster URL")
-	}
-	u.Host = strings.ToLower(u.Host)
-	switch u.Host {
-	case "image.tmdb.org":
-		if tmdbPosterPath.MatchString(u.Path) {
-			return u, nil
-		}
-	case "m.media-amazon.com", "images-na.ssl-images-amazon.com", "ia.media-imdb.com":
-		if imdbPosterPath.MatchString(u.Path) && !strings.Contains(u.Path, "..") {
-			return u, nil
-		}
-	}
-	return nil, fmt.Errorf("unsupported poster URL")
-}
 
 type posterEntry struct {
 	key, contentType, etag string
@@ -53,6 +29,7 @@ type posterEntry struct {
 
 type posterProxy struct {
 	client  *http.Client
+	fetch   *url.URL
 	slots   chan struct{}
 	mu      sync.Mutex
 	lru     *list.List
@@ -60,30 +37,35 @@ type posterProxy struct {
 	bytes   int
 }
 
-func newPosterProxy(proxyURL ...string) *posterProxy {
-	address := ""
-	if len(proxyURL) > 0 {
-		address = proxyURL[0]
+func newPosterProxy(proxyURL, fetchURL string) *posterProxy {
+	var fetch *url.URL
+	if fetchURL != "" {
+		// The destination is a deployment setting; do not use it as an
+		// arbitrary forwarder or fall back to a legacy route on a typo.
+		proxyURL = ""
+		if u, err := url.Parse(fetchURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
+			u.Hostname() != "" && u.Path == httpx.PosterFetchPath && u.User == nil && u.RawQuery == "" &&
+			!u.ForceQuery && u.Fragment == "" && u.RawPath == "" {
+			fetch = u
+		}
 	}
-	client, err := httpx.VPNHTTPClient(address)
+	client, err := httpx.VPNHTTPClient(proxyURL)
 	if err != nil {
 		// Invalid routing configuration must not silently expose poster requests.
 		client, _ = httpx.VPNHTTPClient("")
+	}
+	client.CheckRedirect = httpx.CheckPosterRedirect
+	if fetch != nil {
+		client.Transport = httpx.DirectTransport() // only the internal VPN service, never a CDN
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	if transport, ok := client.Transport.(*http.Transport); ok {
 		transport.MaxConnsPerHost = 8
 	}
 	client.Timeout = 15 * time.Second
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 3 {
-			return fmt.Errorf("too many image redirects")
-		}
-		_, err := allowedPosterURL(req.URL.String())
-		return err
-	}
 	return &posterProxy{
-		client: client,
-		slots:  make(chan struct{}, 8), lru: list.New(), entries: map[string]*list.Element{},
+		client: client, fetch: fetch,
+		slots: make(chan struct{}, 8), lru: list.New(), entries: map[string]*list.Element{},
 	}
 }
 
@@ -140,7 +122,7 @@ func writePoster(w http.ResponseWriter, r *http.Request, v posterEntry) {
 
 func (p *posterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	u, err := allowedPosterURL(r.URL.Query().Get("url"))
+	u, err := httpx.ParsePosterURL(r.URL.Query().Get("url"))
 	if err != nil {
 		http.Error(w, "unsupported poster URL", http.StatusBadRequest)
 		return
@@ -163,7 +145,13 @@ func (p *posterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writePoster(w, r, v)
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, key, nil)
+	requestURL := key
+	if p.fetch != nil {
+		endpoint := *p.fetch
+		endpoint.RawQuery = url.Values{"url": {key}}.Encode()
+		requestURL = endpoint.String()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		http.Error(w, "invalid image request", http.StatusBadRequest)
 		return

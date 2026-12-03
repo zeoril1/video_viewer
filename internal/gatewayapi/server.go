@@ -53,7 +53,8 @@ func NewServer(cfg Config) http.Handler {
 	mux.HandleFunc("POST /api/admin/vpn/check", proxyTo(cfg.TorrentVPNURL))
 	mux.HandleFunc("GET /api/admin/proxies", proxyTo(cfg.TorrentVPNURL))
 	mux.HandleFunc("PUT /api/admin/proxies", proxyTo(cfg.TorrentVPNURL))
-	mux.HandleFunc("POST /api/admin/proxies/refresh", proxyTo(cfg.TorrentVPNURL))
+	// Retired check routes must not reach the generic catalogue admin proxy.
+	mux.HandleFunc("/api/admin/proxies/", http.NotFound)
 	mux.HandleFunc("GET /api/admin/storage", proxyTo(cfg.StreamURL))
 	mux.HandleFunc("DELETE /api/admin/storage/{hash}", proxyTo(cfg.StreamURL))
 

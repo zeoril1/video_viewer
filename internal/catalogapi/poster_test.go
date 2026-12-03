@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zeoril1/video_viewer/internal/httpx"
 )
 
 type posterTransport func(*http.Request) (*http.Response, error)
@@ -30,7 +32,7 @@ func TestPostersKeepExplicitVPNRoute(t *testing.T) {
 		http.Error(w, "test VPN unavailable", http.StatusBadGateway)
 	}))
 	defer proxy.Close()
-	p := newPosterProxy(proxy.URL)
+	p := newPosterProxy(proxy.URL, "")
 	if w := posterRequest(p, testPosterURL); w.Code != http.StatusBadGateway {
 		t.Fatal("poster proxy failure was not reported", w.Code)
 	}
@@ -51,18 +53,18 @@ func posterRequest(p *posterProxy, u string) *httptest.ResponseRecorder {
 }
 func TestPosterURLAllowlist(t *testing.T) {
 	for _, u := range []string{testPosterURL, "https://m.media-amazon.com/images/M/MV5Babc@._V1_.jpg"} {
-		if _, err := allowedPosterURL(u); err != nil {
+		if _, err := httpx.ParsePosterURL(u); err != nil {
 			t.Fatal(u, err)
 		}
 	}
 	for _, u := range []string{"", "http://image.tmdb.org/t/p/w500/abc.jpg", "https://localhost/a.jpg", "https://image.tmdb.org.evil.test/t/p/w500/abc.jpg", "https://user@image.tmdb.org/t/p/w500/abc.jpg", "https://image.tmdb.org:443/t/p/w500/abc.jpg", "https://image.tmdb.org/t/p/w200/abc.jpg", testPosterURL + "?url=http://localhost", "https://m.media-amazon.com/images/../secret.jpg"} {
-		if _, err := allowedPosterURL(u); err == nil {
+		if _, err := httpx.ParsePosterURL(u); err == nil {
 			t.Fatal("allowed", u)
 		}
 	}
 }
 func TestPosterCacheAndPrivateHeaders(t *testing.T) {
-	p := newPosterProxy()
+	p := newPosterProxy("", "")
 	calls := 0
 	p.client.Transport = posterTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
@@ -103,7 +105,7 @@ func TestPosterErrorsNotCachedAndBodiesValidated(t *testing.T) {
 		{"upstream", "failure", 503}, {"html", "<html>failure</html>", 200}, {"oversize", strings.Repeat("x", posterMaxBytes+1), 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newPosterProxy()
+			p := newPosterProxy("", "")
 			calls := 0
 			p.client.Transport = posterTransport(func(*http.Request) (*http.Response, error) {
 				calls++
@@ -122,7 +124,7 @@ func TestPosterErrorsNotCachedAndBodiesValidated(t *testing.T) {
 	}
 }
 func TestPosterRejectsRedirectToInternalHost(t *testing.T) {
-	p := newPosterProxy()
+	p := newPosterProxy("", "")
 	calls := 0
 	p.client.Transport = posterTransport(func(*http.Request) (*http.Response, error) {
 		calls++
@@ -136,7 +138,7 @@ func TestPosterRejectsRedirectToInternalHost(t *testing.T) {
 	}
 }
 func TestPosterCacheBounded(t *testing.T) {
-	p := newPosterProxy()
+	p := newPosterProxy("", "")
 	for i := 0; i < 12; i++ {
 		p.put(posterEntry{key: fmt.Sprint(i), body: make([]byte, posterMaxBytes), expires: time.Now().Add(time.Hour)})
 	}
@@ -145,5 +147,42 @@ func TestPosterCacheBounded(t *testing.T) {
 	}
 	if _, ok := p.cached("0"); ok {
 		t.Fatal("oldest entry not evicted")
+	}
+}
+
+func TestPosterFetchUsesOnlyInternalEndpointAndKeepsCache(t *testing.T) {
+	var requests atomic.Int32
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != httpx.PosterFetchPath || r.URL.Query().Get("url") != testPosterURL ||
+			r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			t.Error("expected only the allowed poster URL, without client secrets")
+		}
+		_, _ = w.Write(testPosterBytes)
+	}))
+	defer service.Close()
+	p := newPosterProxy("", service.URL+httpx.PosterFetchPath)
+	for i := 0; i < 2; i++ {
+		w := posterRequest(p, testPosterURL)
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), testPosterBytes) {
+			t.Fatalf("internal poster fetch failed: HTTP %d", w.Code)
+		}
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("internal poster fetch bypassed the catalog cache: %d requests", requests.Load())
+	}
+}
+
+func TestPosterFetchNeverFollowsInternalServiceRedirect(t *testing.T) {
+	var escaped atomic.Bool
+	out := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { escaped.Store(true) }))
+	defer out.Close()
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, out.URL, http.StatusFound)
+	}))
+	defer service.Close()
+	p := newPosterProxy("", service.URL+httpx.PosterFetchPath)
+	if w := posterRequest(p, testPosterURL); w.Code != http.StatusBadGateway || escaped.Load() {
+		t.Fatalf("internal endpoint redirected outside the protected fetch: HTTP %d", w.Code)
 	}
 }

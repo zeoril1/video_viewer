@@ -6,7 +6,7 @@
   <title>Админ-панель — Кинотека</title>
   <script src="theme.js?v=1"></script>
   <link rel="stylesheet" href="style.css?v=17" />
-  <link rel="stylesheet" href="admin.css?v=9" />
+  <link rel="stylesheet" href="admin.css?v=10" />
   <link rel="stylesheet" href="storage.css?v=2" />
   <link rel="stylesheet" href="redesign.css?v=3" />
 </head>
@@ -94,40 +94,21 @@
 
     <section id="proxies-panel" class="proxies-panel" aria-labelledby="proxies-heading" hidden>
       <h2 id="proxies-heading">Резервные прокси</h2>
-      <p class="storage-note">Основной маршрут для постеров и файлов .torrent — VPN WireGuard. При ошибке VPN автоматически используются проверенные HTTP(S)-прокси и VLESS-серверы. Само видео по BitTorrent скачивается через обычное соединение.</p>
+      <p class="storage-note">Основной маршрут для постеров и файлов .torrent — VPN WireGuard. При ошибке VPN используется включённый резерв из адресов ниже. Само видео по BitTorrent скачивается через обычное соединение.</p>
       <dl class="proxy-details">
-        <div><dt>Текущий маршрут</dt><dd id="proxies-route">—</dd></div>
-        <div><dt>Доступно / кандидатов</dt><dd id="proxies-count">—</dd></div>
-        <div><dt>Порог задержки</dt><dd id="proxies-latency-limit">—</dd></div>
-        <div><dt>Состояние проверки</dt><dd id="proxies-state">—</dd></div>
-        <div><dt>Последний запуск</dt><dd id="proxies-started">—</dd></div>
-        <div><dt>Проверка завершена</dt><dd id="proxies-finished">—</dd></div>
-        <div><dt>Следующая проверка</dt><dd id="proxies-next">—</dd></div>
+        <div><dt>Приоритетный маршрут</dt><dd id="proxies-route">—</dd></div>
+        <div><dt>Добавлено адресов</dt><dd id="proxies-count">—</dd></div>
+        <div><dt>Резервный маршрут</dt><dd id="proxies-state">—</dd></div>
       </dl>
-      <p id="proxies-interval" class="storage-note">Автопроверка выполняется на сервере каждые 5 минут, даже если админка закрыта.</p>
-      <p id="proxies-check-error" class="proxy-check-error" hidden></p>
-      <button id="proxies-refresh" class="auth-btn auth-btn-primary" type="button" disabled>Найти и проверить сейчас</button>
+      <p class="storage-note">При сохранении проверяется формат адресов. Подключение к прокси не проверяется.</p>
       <p id="proxies-status" class="proxy-status" role="status" aria-live="polite"></p>
-      <div class="proxy-table-wrap">
-        <table class="storage-table proxy-table" aria-label="Доступные проверенные прокси">
-          <thead><tr><th>Адрес</th><th>Задержка</th><th>Проверен</th><th>Источник</th><th>Тип</th></tr></thead>
-          <tbody id="proxies-body"></tbody>
-        </table>
-      </div>
-      <p id="proxies-empty" class="storage-note">Загружаем список прокси…</p>
       <form id="proxies-form" class="proxy-form" aria-labelledby="proxies-settings-heading">
         <h3 id="proxies-settings-heading">Настройки резервного маршрута</h3>
         <label class="proxy-toggle"><input id="proxies-enabled" type="checkbox" disabled /> Использовать резервные прокси</label>
-        <label for="proxies-max-latency">Максимальная задержка / пинг, мс</label>
-        <input id="proxies-max-latency" type="number" min="0" max="60000" step="1" value="1000" aria-describedby="proxies-latency-help" required disabled />
-        <p id="proxies-latency-help" class="storage-note">Измеряется задержка HTTPS-запроса через сервер. Всё выше порога исключается из списка и резерва. 0 — без ограничения.</p>
-        <label for="proxies-sources">HTTPS-источники списков</label>
-        <textarea id="proxies-sources" rows="4" placeholder="https://example.org/proxies.txt" aria-describedby="proxies-sources-help" spellcheck="false" disabled></textarea>
-        <p id="proxies-sources-help" class="storage-note">Одна HTTPS-ссылка на список HTTP(S)-прокси или подписку VLESS на строку.</p>
-        <button id="proxies-add-subscription" class="auth-btn" type="button" disabled>Добавить подписку zieng2/wl</button>
-        <label for="proxies-static">Прокси вручную</label>
-        <textarea id="proxies-static" rows="4" placeholder="1.2.3.4:8080" aria-describedby="proxies-static-help" spellcheck="false" disabled></textarea>
-        <p id="proxies-static-help" class="storage-note">Один адрес на строку: IP:порт, http://IP:порт, https://IP:порт или полная ссылка vless://. Для HTTP(S)-прокси логин и пароль не поддерживаются.</p>
+        <label for="proxies-static">Адреса прокси</label>
+        <textarea id="proxies-static" rows="8" placeholder="http://proxy.example:8080" aria-describedby="proxies-static-help proxies-auth-help" spellcheck="false" autocapitalize="off" autocomplete="off" disabled></textarea>
+        <p id="proxies-static-help" class="storage-note">Один адрес на строку: http://, https://, socks4://, socks4a://, socks5://, socks5h:// или полная ссылка vless://. Адрес host:port без схемы означает HTTP. Для IPv6 используйте [адрес]:порт.</p>
+        <p id="proxies-auth-help" class="storage-note">При необходимости укажите данные доступа в ссылке: user:password@host:port для HTTP(S) и SOCKS5, userid@host:port для SOCKS4. Полные ссылки видны только администратору в этом редакторе.</p>
         <p id="proxies-dirty" class="storage-note" hidden>Изменения ещё не сохранены.</p>
         <button id="proxies-save" class="auth-btn" type="submit" disabled>Сохранить настройки</button>
       </form>
@@ -220,6 +201,6 @@
     </div>
   </main>
 
-  <script src="admin.js?v=9"></script>
+  <script src="admin.js?v=10"></script>
 </body>
 </html>

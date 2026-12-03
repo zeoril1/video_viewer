@@ -4,12 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,197 +15,66 @@ import (
 	"github.com/zeoril1/video_viewer/internal/vless"
 )
 
-const Interval = 5 * time.Minute
-const healthyLifetime = 10 * time.Minute
-const refreshTimeout = 2 * time.Minute
 const routeAttemptTimeout = 3 * time.Second
+const routeTotalTimeout = 8 * time.Second
+const maxRouteAttempts = 3
 
-var ErrUnavailable = errors.New("no recently verified public proxy is available")
-
-func latencyAllowed(latencyMS int64, maxLatencyMS int) bool {
-	return maxLatencyMS == 0 || latencyMS <= int64(maxLatencyMS)
-}
-
-type Item struct {
-	Address   string    `json:"address"`
-	LatencyMS int64     `json:"latency_ms"`
-	CheckedAt time.Time `json:"checked_at"`
-	Source    string    `json:"source"`
-	Protocol  string    `json:"protocol,omitempty"`
-	Name      string    `json:"name,omitempty"`
-}
+var ErrUnavailable = errors.New("Не удалось подключиться через заданные прокси")
 
 type Status struct {
-	Config          Config     `json:"config"`
-	IntervalSeconds int        `json:"interval_seconds"`
-	Running         bool       `json:"running"`
-	LastStartedAt   *time.Time `json:"last_started_at,omitempty"`
-	LastFinishedAt  *time.Time `json:"last_finished_at,omitempty"`
-	NextRunAt       *time.Time `json:"next_run_at,omitempty"`
-	LastError       string     `json:"last_error"`
-	Candidates      int        `json:"candidates"`
-	Available       int        `json:"available"`
-	Items           []Item     `json:"items"`
+	Config     Config `json:"config"`
+	Configured int    `json:"configured"`
 }
-
 type Manager struct {
-	path                     string
-	update                   sync.Mutex
-	mu                       sync.Mutex
-	status                   Status
-	items                    map[string]Item
-	transports               map[string]*http.Transport
-	failed                   map[string]time.Time
-	cursors                  map[string]uint64
-	closed, started, pending bool
-	generation               uint64
-	index                    uint64
-	nextTick                 time.Time
-	ctx                      context.Context
-	cancel                   context.CancelFunc
-	runCancel                context.CancelFunc
-	wg                       sync.WaitGroup
-	// Internal seams keep tests deterministic without mass network requests.
-	now          func() time.Time
-	ticker       func(time.Duration) (<-chan time.Time, func())
-	fetch        func(context.Context, string) ([]string, error)
-	check        func(context.Context, string) (int64, error)
-	dial         dialFunc
-	tlsConfig    *tls.Config
-	targets      []probeTarget
-	probeTimeout time.Duration
-	vless        vlessNetwork
+	path         string
+	update       sync.Mutex
+	mu           sync.Mutex
+	config       Config
+	closed       bool
+	generation   uint64
+	cursor       int
+	ctx          context.Context
+	cancel       context.CancelFunc
+	configCtx    context.Context
+	configCancel context.CancelFunc
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
+	transports   map[string]*http.Transport
+	connections  map[*managedConn]struct{}
+	// Local test seams. Production endpoints always use public DNS pinning.
+	dial           dialFunc
+	lookup         lookupFunc
+	tlsConfig      *tls.Config
+	vless          vlessNetwork
+	attemptTimeout time.Duration
 }
 
 func NewManager(path string) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{path: path, ctx: ctx, cancel: cancel, items: map[string]Item{}, transports: map[string]*http.Transport{}, failed: map[string]time.Time{}, cursors: map[string]uint64{}, now: time.Now, dial: dialPublic, targets: append([]probeTarget(nil), probeTargets...)}
-	m.ticker = func(d time.Duration) (<-chan time.Time, func()) { t := time.NewTicker(d); return t.C, t.Stop }
-	m.fetch = m.fetchSource
-	m.vless = vless.NewPool()
-	m.probeTimeout = 2500 * time.Millisecond
-	m.check = m.checkProxy
-	m.status = Status{Config: DefaultConfig(), IntervalSeconds: 300, Items: []Item{}}
+	configCtx, configCancel := context.WithCancel(ctx)
+	m := &Manager{path: path, ctx: ctx, cancel: cancel, configCtx: configCtx, configCancel: configCancel,
+		config: DefaultConfig(), dial: dialPublic, lookup: net.DefaultResolver.LookupNetIP, vless: vless.NewPool(), attemptTimeout: routeAttemptTimeout,
+		transports: make(map[string]*http.Transport), connections: make(map[*managedConn]struct{})}
 	if strings.TrimSpace(path) == "" {
-		m.status.Config = Config{Sources: []string{}, Static: []string{}}
-		m.status.LastError = "Не задан путь к настройкам резервных прокси"
-		return m, errors.New(m.status.LastError)
+		m.config = Config{Static: []string{}}
+		return m, errors.New("Не задан путь к настройкам резервных прокси")
 	}
 	c, err := readConfig(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
 	}
 	if err != nil {
-		m.status.Config = Config{Sources: []string{}, Static: []string{}}
-		m.status.LastError = "Не удалось прочитать настройки резервных прокси; сохраните их заново в админке"
-		return m, errors.New(m.status.LastError)
+		m.config = Config{Static: []string{}}
+		return m, errors.New("Не удалось прочитать настройки резервных прокси; сохраните их заново в админке")
 	}
-	m.status.Config = c
+	m.config = c
 	return m, nil
 }
-
-func (m *Manager) Start(ctx context.Context) {
-	m.mu.Lock()
-	if m.closed || m.started {
-		m.mu.Unlock()
-		return
-	}
-	m.started = true
-	m.nextTick = m.now().UTC().Add(Interval)
-	m.wg.Add(1)
-	m.mu.Unlock()
-	go func() {
-		defer m.wg.Done()
-		ticks, stop := m.ticker(Interval)
-		defer stop()
-		m.Refresh()
-		for {
-			select {
-			case <-ctx.Done():
-				m.stop()
-				return
-			case <-m.ctx.Done():
-				return
-			case <-ticks:
-				m.mu.Lock()
-				m.nextTick = m.now().UTC().Add(Interval)
-				if m.status.Config.Enabled && !m.closed {
-					next := m.nextTick
-					m.status.NextRunAt = &next
-				}
-				m.mu.Unlock()
-				m.Refresh()
-			}
-		}
-	}()
-}
-
-func (m *Manager) stop() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
-	m.closed = true
-	m.pending = false
-	m.cancel()
-	if m.runCancel != nil {
-		m.runCancel()
-	}
-	m.status.NextRunAt = nil
-	for key, t := range m.transports {
-		t.CloseIdleConnections()
-		delete(m.transports, key)
-	}
-	m.items = map[string]Item{}
-	m.failed = map[string]time.Time{}
-	m.cursors = map[string]uint64{}
-}
-
-func (m *Manager) Close() {
-	m.stop()
-	m.wg.Wait()
-	if m.vless != nil {
-		m.vless.Close()
-	}
-}
-
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.status
-	s.Config = copyConfig(s.Config)
-	s.Items = []Item{}
-	if !m.closed && s.Config.Enabled {
-		now := m.now()
-		for _, item := range m.items {
-			if !now.Before(item.CheckedAt) && now.Sub(item.CheckedAt) < healthyLifetime && latencyAllowed(item.LatencyMS, s.Config.MaxLatencyMS) {
-				s.Items = append(s.Items, publicItem(item))
-			}
-		}
-	}
-	sort.Slice(s.Items, func(i, j int) bool {
-		if s.Items[i].LatencyMS == s.Items[j].LatencyMS {
-			return s.Items[i].Address < s.Items[j].Address
-		}
-		return s.Items[i].LatencyMS < s.Items[j].LatencyMS
-	})
-	s.Available = len(s.Items)
-	if s.LastStartedAt != nil {
-		t := *s.LastStartedAt
-		s.LastStartedAt = &t
-	}
-	if s.LastFinishedAt != nil {
-		t := *s.LastFinishedAt
-		s.LastFinishedAt = &t
-	}
-	if s.NextRunAt != nil {
-		t := *s.NextRunAt
-		s.NextRunAt = &t
-	}
-	return s
+	return Status{Config: copyConfig(m.config), Configured: len(m.config.Static)}
 }
-
 func (m *Manager) Replace(c Config) (Status, error) {
 	c, err := validateConfig(c)
 	if err != nil {
@@ -225,274 +92,91 @@ func (m *Manager) Replace(c Config) (Status, error) {
 		return m.Status(), errors.New("Не удалось сохранить настройки резервных прокси")
 	}
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return m.Status(), net.ErrClosed
-	}
+	m.configCancel()
+	m.configCtx, m.configCancel = context.WithCancel(m.ctx)
 	m.generation++
-	m.status.Config = c
-	m.status.LastError = ""
-	m.status.Candidates = 0
-	m.status.NextRunAt = nil
-	m.items = map[string]Item{}
-	m.failed = map[string]time.Time{}
-	m.cursors = map[string]uint64{}
-	for key, t := range m.transports {
-		t.CloseIdleConnections()
-		delete(m.transports, key)
-	}
-	m.pending = c.Enabled
-	if m.runCancel != nil {
-		m.runCancel()
-	}
-	running := m.status.Running
+	m.config, m.cursor = c, 0
+	transports, connections := m.detachConnectionsLocked()
 	m.mu.Unlock()
-	if !running {
-		m.Refresh()
-	}
+	closeDetached(transports, connections)
 	return m.Status(), nil
 }
-
-func (m *Manager) Refresh() bool {
-	m.mu.Lock()
-	if m.closed || !m.status.Config.Enabled || m.status.Running {
+func (m *Manager) detachConnectionsLocked() ([]*http.Transport, []*managedConn) {
+	transports := make([]*http.Transport, 0, len(m.transports))
+	for _, transport := range m.transports {
+		transports = append(transports, transport)
+	}
+	m.transports = make(map[string]*http.Transport)
+	connections := make([]*managedConn, 0, len(m.connections))
+	for connection := range m.connections {
+		connections = append(connections, connection)
+	}
+	return transports, connections
+}
+func closeDetached(transports []*http.Transport, connections []*managedConn) {
+	for _, transport := range transports {
+		transport.CloseIdleConnections()
+	}
+	for _, connection := range connections {
+		_ = connection.Close()
+	}
+}
+func (m *Manager) Close() {
+	m.closeOnce.Do(func() {
+		m.update.Lock()
+		m.mu.Lock()
+		m.closed = true
+		m.cancel()
+		m.configCancel()
+		transports, connections := m.detachConnectionsLocked()
 		m.mu.Unlock()
-		return false
-	}
-	cfg := copyConfig(m.status.Config)
-	generation := m.generation
-	cursors := make(map[string]uint64, len(m.cursors))
-	for source, cursor := range m.cursors {
-		cursors[source] = cursor
-	}
-	old := make([]Item, 0, len(m.items))
-	for _, item := range m.items {
-		old = append(old, item)
-	}
-	sort.Slice(old, func(i, j int) bool { return old[i].CheckedAt.Before(old[j].CheckedAt) })
-	ctx, cancel := context.WithTimeout(m.ctx, refreshTimeout)
-	m.runCancel = cancel
-	started := m.now().UTC()
-	next := started.Add(Interval)
-	if m.started && m.nextTick.After(started) {
-		next = m.nextTick
-	}
-	m.status.Running = true
-	m.status.LastStartedAt = &started
-	m.status.NextRunAt = &next
-	m.pending = false
-	m.wg.Add(1)
-	m.mu.Unlock()
-	go func() { defer m.wg.Done(); defer cancel(); m.refresh(ctx, cfg, generation, old, cursors) }()
-	return true
-}
-
-func (m *Manager) refresh(ctx context.Context, cfg Config, generation uint64, old []Item, cursors map[string]uint64) {
-	// Always recheck old entries, even when every source list is unavailable.
-	candidates := make([]Item, 0, maxCandidates)
-	seen := map[string]bool{}
-	add := func(address, source string) {
-		if normalized, ok := normalizeProxy(address); ok && !seen[normalized] && len(candidates) < maxCandidates {
-			seen[normalized] = true
-			candidates = append(candidates, Item{Address: normalized, Source: source})
-		}
-	}
-	for _, item := range old {
-		add(item.Address, item.Source)
-	}
-	for _, address := range cfg.Static {
-		add(address, "static")
-	}
-	lists := make([][]string, len(cfg.Sources))
-	errs := make([]error, len(cfg.Sources))
-	var fetches sync.WaitGroup
-	sem := make(chan struct{}, 3)
-	for i, source := range cfg.Sources {
-		fetches.Add(1)
-		go func(i int, source string) {
-			defer fetches.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				errs[i] = ctx.Err()
-				return
-			}
-			lists[i], errs[i] = m.fetch(ctx, source)
-		}(i, source)
-	}
-	fetches.Wait()
-	// Interleave sources so one large provider cannot consume the whole pool.
-	for n := 0; n < maxParsedCandidates && len(candidates) < maxCandidates; n++ {
-		added := false
-		for i, list := range lists {
-			if n < len(list) && len(candidates) < maxCandidates {
-				source := cfg.Sources[i]
-				position := int(cursors[source] % uint64(len(list)))
-				cursors[source]++
-				add(list[position], source)
-				added = true
-			}
-		}
-		if !added {
-			break
-		}
-	}
-	healthy := map[string]Item{}
-	for _, item := range old {
-		if age := m.now().Sub(item.CheckedAt); age >= 0 && age < healthyLifetime && latencyAllowed(item.LatencyMS, cfg.MaxLatencyMS) {
-			healthy[item.Address] = item
-		}
-	}
-	var checks sync.WaitGroup
-	var resultMu sync.Mutex
-	jobs := make(chan Item)
-	for range 16 {
-		checks.Add(1)
-		go func() {
-			defer checks.Done()
-			for item := range jobs {
-				if ctx.Err() != nil {
-					continue
-				}
-				latency, err := m.check(ctx, item.Address)
-				resultMu.Lock()
-				if errors.Is(err, vless.ErrBusy) {
-					// Capacity pressure is not evidence that a known node died.
-				} else if err != nil || !latencyAllowed(latency, cfg.MaxLatencyMS) {
-					delete(healthy, item.Address)
-				} else {
-					item.LatencyMS = latency
-					item.CheckedAt = m.now().UTC()
-					healthy[item.Address] = item
-				}
-				resultMu.Unlock()
-			}
-		}()
-	}
-	for _, item := range candidates {
-		select {
-		case jobs <- item:
-		case <-ctx.Done():
-		}
-	}
-	close(jobs)
-	checks.Wait()
-	var failures []string
-	failedSources := 0
-	for _, err := range errs {
-		if err != nil {
-			failedSources++
-		}
-	}
-	if failedSources > 0 {
-		failures = append(failures, fmt.Sprintf("Не удалось обновить источники: %d из %d", failedSources, len(errs)))
-	}
-	if len(healthy) == 0 {
-		failures = append(failures, "Ни один прокси не прошёл проверку HTTPS")
-	}
-	if ctx.Err() != nil {
-		failures = append(failures, "Проверка прервана или превышено время ожидания")
-	}
-	m.mu.Lock()
-	if generation == m.generation && !m.closed {
-		// A proxy can fail during application use while a refresh is running;
-		// a successful subsequent probe is the only way to reintroduce it.
-		for address, item := range healthy {
-			if failedAt, failed := m.failed[address]; failed && !item.CheckedAt.After(failedAt) {
-				delete(healthy, address)
-			}
-		}
-		m.failed = map[string]time.Time{}
-		m.cursors = cursors
-		m.items = healthy
-		if len(healthy) == 0 && !strings.Contains(strings.Join(failures, "; "), "Ни один прокси") {
-			failures = append(failures, "Ни один прокси не прошёл проверку HTTPS")
-		}
-		m.status.Candidates = len(candidates)
-		m.status.LastError = strings.Join(failures, "; ")
-		for address, t := range m.transports {
-			if _, ok := healthy[address]; !ok {
-				t.CloseIdleConnections()
-				delete(m.transports, address)
-			}
-		}
-	}
-	finished := m.now().UTC()
-	m.status.LastFinishedAt = &finished
-	m.status.Running = false
-	m.runCancel = nil
-	pending := m.pending && !m.closed
-	m.mu.Unlock()
-	if pending {
-		m.Refresh()
-	}
-}
-
-func (m *Manager) healthyItems() []Item {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var items []Item
-	if m.closed || !m.status.Config.Enabled {
-		return items
-	}
-	now := m.now()
-	for _, item := range m.items {
-		if age := now.Sub(item.CheckedAt); age >= 0 && age < healthyLifetime && latencyAllowed(item.LatencyMS, m.status.Config.MaxLatencyMS) {
-			items = append(items, item)
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].LatencyMS == items[j].LatencyMS {
-			return items[i].Address < items[j].Address
-		}
-		return items[i].LatencyMS < items[j].LatencyMS
+		m.update.Unlock()
+		closeDetached(transports, connections)
+		m.vless.Close()
+		m.wg.Wait()
 	})
-	return items
 }
-
-func (m *Manager) markFailed(address string) {
+func (m *Manager) operation(parent context.Context) (context.Context, context.CancelFunc, []string, int, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.items, address)
-	if len(m.items) == 0 {
-		m.status.LastError = "Проверенные резервные прокси недоступны"
+	if m.closed || !m.config.Enabled || len(m.config.Static) == 0 {
+		return nil, nil, nil, 0, 0, ErrUnavailable
 	}
-	if m.status.Running {
-		m.failed[address] = m.now()
-	}
-	if t := m.transports[address]; t != nil {
-		t.CloseIdleConnections()
-		delete(m.transports, address)
-	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(m.configCtx, cancel)
+	cleanup := func() { stop(); cancel() }
+	start := m.cursor % len(m.config.Static)
+	entries := append([]string{}, m.config.Static[start:]...)
+	entries = append(entries, m.config.Static[:start]...)
+	m.wg.Add(1)
+	return ctx, cleanup, entries, start, m.generation, nil
 }
 
-func (m *Manager) transport(address string) (*http.Transport, error) {
+// Continue beyond a failed bounded group on the next use. A successful entry
+// stays first until it fails or the user replaces/reorders the manual list.
+func (m *Manager) used(generation uint64, index int, success bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	item, ok := m.items[address]
-	age := m.now().Sub(item.CheckedAt)
-	if m.closed || !m.status.Config.Enabled || !ok || age < 0 || age >= healthyLifetime || !latencyAllowed(item.LatencyMS, m.status.Config.MaxLatencyMS) {
+	if m.generation != generation || m.closed || len(m.config.Static) == 0 {
+		return
+	}
+	if !success {
+		index++
+	}
+	m.cursor = index % len(m.config.Static)
+}
+func (m *Manager) transport(raw string, generation uint64) (*http.Transport, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || !m.config.Enabled || m.generation != generation {
 		return nil, ErrUnavailable
 	}
-	if t := m.transports[address]; t != nil {
-		return t, nil
+	if transport := m.transports[raw]; transport != nil {
+		return transport, nil
 	}
-	t := m.proxyTransport(address)
-	m.transports[address] = t
-	return t, nil
-}
-
-func (m *Manager) orderedItems() []Item {
-	items := m.healthyItems()
-	if len(items) == 0 {
-		return items
-	}
-	m.mu.Lock()
-	start := int(m.index % uint64(len(items)))
-	m.index++
-	m.mu.Unlock()
-	return append(items[start:], items[:start]...)
+	transport := m.proxyTransport(raw, generation, m.configCtx)
+	m.transports[raw] = transport
+	return transport, nil
 }
 
 type responseBody struct {
@@ -516,96 +200,138 @@ func (m *Manager) RoundTrip(r *http.Request) (response *http.Response, resultErr
 		}
 	}()
 	if !requestDestination(r) {
-		return nil, errors.New("public proxy destination is not allowed")
+		return nil, errors.New("Адрес назначения прокси недопустим")
 	}
-	items := m.orderedItems()
-	if len(items) == 0 {
-		return nil, ErrUnavailable
+	ctx, cleanup, entries, start, generation, err := m.operation(r.Context())
+	if err != nil {
+		return nil, err
 	}
+	defer m.wg.Done()
+	keepBody := false
+	defer func() {
+		if !keepBody {
+			cleanup()
+		}
+	}()
+	deadline := time.Now().Add(routeTotalTimeout)
 	replayable := (r.Method == http.MethodGet || r.Method == http.MethodHead) && (r.Body == nil || r.Body == http.NoBody || r.GetBody != nil)
-	for i, item := range items[:min(3, len(items))] {
-		if r.Context().Err() != nil {
-			return nil, r.Context().Err()
+	for i, raw := range entries[:min(maxRouteAttempts, len(entries))] {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			break
 		}
 		if i > 0 && !replayable {
 			break
 		}
-		request := r.Clone(r.Context())
+		request := r.Clone(ctx)
 		if i > 0 && r.Body != nil && r.Body != http.NoBody {
-			body, err := r.GetBody()
+			request.Body, err = r.GetBody()
 			if err != nil {
-				return nil, err
+				return nil, errors.New("Не удалось повторно открыть тело запроса")
 			}
-			request.Body = body
 		}
-		t, err := m.transport(item.Address)
+		transport, err := m.transport(raw, generation)
 		if err != nil {
-			if request.Body != nil && i > 0 {
+			if i > 0 && request.Body != nil {
 				_ = request.Body.Close()
 			}
-			continue
+			break
 		}
-		attempt, cancel := context.WithCancel(request.Context())
+		attempt, cancel := context.WithCancel(ctx)
 		expired := make(chan struct{})
-		timer := time.AfterFunc(routeAttemptTimeout, func() { cancel(); close(expired) })
-		resp, err := t.RoundTrip(request.WithContext(attempt))
+		timer := time.AfterFunc(min(m.attemptTimeout, time.Until(deadline)), func() { cancel(); close(expired) })
+		resp, requestErr := transport.RoundTrip(request.WithContext(attempt))
 		if !timer.Stop() {
 			<-expired
 		}
-		if err == nil && attempt.Err() == nil && resp.StatusCode != http.StatusProxyAuthRequired {
-			resp.Body = responseBody{ReadCloser: resp.Body, cancel: cancel}
+		if requestErr == nil && attempt.Err() == nil && resp.StatusCode != http.StatusProxyAuthRequired {
+			m.used(generation, start+i, true)
+			resp.Body = responseBody{ReadCloser: resp.Body, cancel: func() { cancel(); cleanup() }}
+			keepBody = true
 			return resp, nil
 		}
 		cancel()
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
-		if r.Context().Err() != nil {
-			return nil, r.Context().Err()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			m.used(generation, start+i, false)
 		}
-		if errors.Is(err, vless.ErrBusy) {
-			continue
+		if ctx.Err() != nil {
+			break
 		}
-		m.markFailed(item.Address)
+	}
+	if r.Context().Err() != nil {
+		return nil, r.Context().Err()
+	}
+	return nil, ErrUnavailable
+}
+func (m *Manager) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if (network != "tcp" && network != "tcp4" && network != "tcp6") || !validDestination(address) {
+		return nil, errors.New("Адрес назначения прокси недопустим")
+	}
+	opCtx, cleanup, entries, start, generation, err := m.operation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer m.wg.Done()
+	defer cleanup()
+	deadline := time.Now().Add(routeTotalTimeout)
+	for i, raw := range entries[:min(maxRouteAttempts, len(entries))] {
+		if opCtx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		attempt, cancel := context.WithTimeout(opCtx, min(m.attemptTimeout, time.Until(deadline)))
+		connection, err := m.openManualTunnel(attempt, raw, network, address, generation)
+		cancel()
+		if err == nil {
+			m.mu.Lock()
+			stale := m.closed || m.generation != generation
+			m.mu.Unlock()
+			if stale {
+				_ = connection.Close()
+				return nil, ErrUnavailable
+			}
+			m.used(generation, start+i, true)
+			return connection, nil
+		}
+		if !errors.Is(opCtx.Err(), context.Canceled) {
+			m.used(generation, start+i, false)
+		}
+		if opCtx.Err() != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return nil, ErrUnavailable
 }
 
-func (m *Manager) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if (network != "tcp" && network != "tcp4" && network != "tcp6") || !validDestination(address) {
-		return nil, errors.New("public proxy tunnel destination is not allowed")
+type managedConn struct {
+	net.Conn
+	owner *Manager
+	once  sync.Once
+}
+
+func (m *Manager) track(connection net.Conn, generation uint64) (net.Conn, error) {
+	m.mu.Lock()
+	if m.closed || m.generation != generation {
+		m.mu.Unlock()
+		_ = connection.Close()
+		return nil, net.ErrClosed
 	}
-	items := m.orderedItems()
-	if len(items) == 0 {
-		return nil, ErrUnavailable
-	}
-	for _, item := range items[:min(3, len(items))] {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// Recheck freshness immediately before dialing an item from the snapshot.
-		if _, err := m.transport(item.Address); err != nil {
-			continue
-		}
-		attempt, cancel := context.WithTimeout(ctx, routeAttemptTimeout)
-		var conn net.Conn
-		var err error
-		if isVLESS(item.Address) {
-			conn, err = m.vless.DialContext(attempt, item.Address, network, address)
-		} else {
-			conn, err = m.openProxyTunnel(attempt, item.Address, address)
-		}
-		cancel()
-		if err == nil {
-			return conn, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, vless.ErrBusy) {
-			continue
-		}
-		m.markFailed(item.Address)
-	}
-	return nil, ErrUnavailable
+	tracked := &managedConn{Conn: connection, owner: m}
+	m.connections[tracked] = struct{}{}
+	m.mu.Unlock()
+	return tracked, nil
+}
+func (c *managedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.owner.mu.Lock()
+		delete(c.owner.connections, c)
+		c.owner.mu.Unlock()
+		err = c.Conn.Close()
+	})
+	return err
 }

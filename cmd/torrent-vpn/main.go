@@ -37,9 +37,8 @@ func main() {
 		log.Print("torrent-vpn: saved proxy settings could not be loaded; update them in the admin panel")
 	}
 	if pool == nil {
-		log.Fatal("torrent-vpn: proxy checker could not be initialized")
+		log.Fatal("torrent-vpn: proxy configuration could not be initialized")
 	}
-	pool.Start(ctx)
 	defer pool.Close()
 	router := torrentvpn.NewFallbackRouter(manager, pool)
 	control := &http.Server{Addr: *addr, Handler: torrentvpn.NewControlHandler(manager, authURL, torrentvpn.ProxyControlOptions{Pool: pool, Router: router}), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}

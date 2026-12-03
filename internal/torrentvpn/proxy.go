@@ -18,9 +18,8 @@ type proxyHandler struct {
 }
 
 // NewProxyHandler accepts forward HTTP and CONNECT requests on an internal-only
-// listener. Every upstream TCP connection and destination DNS lookup uses the
-// active WireGuard netstack, with an optional checked-proxy fallback. There is
-// no direct-network fallback when both protected routes are unavailable.
+// listener. It opens upstream connections through the WireGuard netstack or a
+// configured fallback proxy. It never connects directly to the origin.
 func NewProxyHandler(manager *Manager, fallbacks ...FallbackNetwork) http.Handler {
 	var network FallbackNetwork = manager
 	if len(fallbacks) > 0 && fallbacks[0] != nil {

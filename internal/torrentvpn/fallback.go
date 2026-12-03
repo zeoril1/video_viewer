@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// FallbackNetwork carries protected downloads through checked proxies only.
+// FallbackNetwork carries protected downloads through configured proxies only.
 // Implementations must never fall back to an ordinary origin connection.
 type FallbackNetwork interface {
 	RoundTrip(*http.Request) (*http.Response, error)
@@ -27,7 +27,7 @@ type fallbackRouter struct {
 	retryAt        time.Time
 }
 
-// NewFallbackRouter is shared by the forward proxy and its admin status API.
+// NewFallbackRouter handles routing for the forward proxy and poster fetches.
 func NewFallbackRouter(primary *Manager, fallback FallbackNetwork) *fallbackRouter {
 	return newFallbackRouter(primary, fallback)
 }

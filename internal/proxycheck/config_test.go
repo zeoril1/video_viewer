@@ -1,8 +1,8 @@
 package proxycheck
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -10,26 +10,55 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 )
 
-func TestParsePublicListsAndRejectCredentialsPrivateAndOtherProtocols(t *testing.T) {
-	for _, body := range []string{
-		"8.8.8.8:8080\nhttp://8.8.8.8:8080\nhttps://1.1.1.1:8443\n127.0.0.1:80\n10.0.0.1:80\n198.51.100.4:80\nuser:pass@9.9.9.9:80\nsocks5://9.9.9.9:1080\n",
-		`{"data":[{"ip":"8.8.8.8","port":8080},{"ip":"1.1.1.1","port":"8443","protocol":"https"},{"ip":"127.0.0.1","port":80}]}`,
-		`["8.8.8.8:8080","https://1.1.1.1:8443","http://user:pass@9.9.9.9:80"]`,
-	} {
-		want := []string{"http://8.8.8.8:8080", "https://1.1.1.1:8443"}
-		if got := parseList([]byte(body)); !reflect.DeepEqual(got, want) {
-			t.Fatalf("parsed %v want %v", got, want)
-		}
+func TestManualProxyConfigNormalizesAddressesAndKeepsOrder(t *testing.T) {
+	const profile = "vless://11111111-1111-4111-8111-111111111111@8.8.8.8:443?encryption=none&security=tls&type=raw"
+	c, err := validateConfig(Config{Enabled: true, Static: []string{
+		"  8.8.8.8:8080 ", "http://8.8.8.8:8080/", "https://user:p%40ss@PROXY.example:8443",
+		"socks4://userid@1.1.1.1:1080", "socks4a://proxy.example:1080",
+		"socks5://user:pass@9.9.9.9:1080", "socks5h://[2606:4700:4700::1111]:1080",
+		profile,
+	}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, raw := range []string{"http://localhost/list", "https://localhost/list", "https://127.0.0.1/list", "https://user:secret@example.com/list", "https://example.com:8443/list", "https://router.local/list", "https://metadata.google.internal/list"} {
-		if validSourceURL(raw) {
-			t.Errorf("unsafe source accepted: %s", raw)
-		}
+	want := Config{Enabled: true, Static: []string{
+		"http://8.8.8.8:8080", "https://user:p%40ss@proxy.example:8443",
+		"socks4://userid@1.1.1.1:1080", "socks4a://proxy.example:1080",
+		"socks5://user:pass@9.9.9.9:1080", "socks5h://[2606:4700:4700::1111]:1080",
+		profile,
+	}}
+	if !reflect.DeepEqual(c, want) {
+		t.Fatalf("unexpected normalized proxy configuration: %#v", c)
+	}
+}
+
+func TestManualProxyConfigRejectsUnsafeAndInvalidAddresses(t *testing.T) {
+	const secret = "test-credential"
+	for _, tc := range []struct{ name, uri string }{
+		{"loopback", "http://user:" + secret + "@127.0.0.1:80"},
+		{"private", "socks5://user:" + secret + "@192.168.1.1:1080"},
+		{"internal", "https://user:" + secret + "@metadata.google.internal:443"},
+		{"bad port", "socks4://" + secret + "@proxy.example:65536"},
+		{"path", "http://user:" + secret + "@proxy.example:80/file"},
+		{"auth line break", "http://user:" + secret + "%0A@proxy.example:80"},
+		{"SOCKS4 password", "socks4a://user:" + secret + "@proxy.example:1080"},
+		{"missing SOCKS5 password", "socks5h://" + secret + "@proxy.example:1080"},
+		{"unsupported scheme", "ftp://user:" + secret + "@proxy.example:21"},
+		{"invalid VLESS", "vless://" + secret + "@proxy.example:443?security=tls"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateConfig(Config{Enabled: true, Static: []string{tc.uri}})
+			if err == nil {
+				t.Fatal("invalid proxy accepted")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatal("proxy validation error exposes credentials")
+			}
+		})
 	}
 	for _, host := range []string{"::1", "::ffff:127.0.0.1", "192.168.1.1", "172.18.0.3", "169.254.169.254", "100.64.1.2", "fc00::1", "fec0::1", "192.0.2.2", "203.0.113.1"} {
 		if publicIP(netip.MustParseAddr(host)) {
@@ -66,14 +95,14 @@ func TestPersistentConfigAtomicReloadAndBadStoredRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.Status().Config.Enabled || len(m.Status().Config.Sources) != 1 || m.Status().Config.MaxLatencyMS != 1000 {
-		t.Fatal("missing default sources")
+	defer m.Close()
+	if status := m.Status(); !status.Config.Enabled || status.Configured != 0 || len(status.Config.Static) != 0 {
+		t.Fatalf("unexpected default proxy settings: %#v", status)
 	}
-	config := Config{Enabled: false, Sources: []string{"https://example.com/proxies.txt"}, Static: []string{"8.8.8.8:8080"}}
-	if _, err = m.Replace(config); err != nil {
+	const address = "socks5://user:pass@8.8.8.8:1080"
+	if _, err := m.Replace(Config{Enabled: false, Static: []string{address}}); err != nil {
 		t.Fatal(err)
 	}
-	m.Close()
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -81,24 +110,19 @@ func TestPersistentConfigAtomicReloadAndBadStoredRecovery(t *testing.T) {
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("configuration mode %o", info.Mode().Perm())
 	}
-	m, err = NewManager(path)
-	if err != nil {
-		t.Fatal(err)
+	config, err := readConfig(path)
+	if err != nil || config.Enabled || !reflect.DeepEqual(config.Static, []string{address}) {
+		t.Fatalf("reloaded settings: %#v err=%v", config, err)
 	}
-	defer m.Close()
-	if got := m.Status().Config.Static; !reflect.DeepEqual(got, []string{"http://8.8.8.8:8080"}) {
-		t.Fatalf("reloaded static %v", got)
+	before := readProxyConfigFile(t, path)
+	if _, err = m.Replace(Config{Enabled: true, Static: []string{"socks5h://user:pass@127.0.0.1:1080"}}); err == nil {
+		t.Fatal("invalid replacement was accepted")
 	}
-	before, _ := os.ReadFile(path)
-	if _, err = m.Replace(Config{Static: []string{"http://user:password@8.8.8.8:80"}}); err == nil {
-		t.Fatal("credentials accepted")
-	}
-	after, _ := os.ReadFile(path)
-	if string(before) != string(after) {
+	if !bytes.Equal(before, readProxyConfigFile(t, path)) {
 		t.Fatal("invalid replacement changed persistent config")
 	}
 	m.Close()
-	broken := []byte(`{"enabled":true,"sources": [this is broken`)
+	broken := []byte("{\"enabled\":true,\"static\":[this is broken")
 	if err := os.WriteFile(path, broken, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +131,10 @@ func TestPersistentConfigAtomicReloadAndBadStoredRecovery(t *testing.T) {
 		t.Fatal("bad config did not return repairable manager and error")
 	}
 	defer recovered.Close()
-	if s := recovered.Status(); s.Config.Enabled || s.LastError == "" || s.Available != 0 {
-		t.Fatalf("unsafe bad-config state %#v", s)
+	if status := recovered.Status(); status.Config.Enabled || status.Configured != 0 {
+		t.Fatalf("unsafe bad-config state %#v", status)
 	}
-	if data, _ := os.ReadFile(path); string(data) != string(broken) {
+	if !bytes.Equal(broken, readProxyConfigFile(t, path)) {
 		t.Fatal("corrupt original was overwritten")
 	}
 	if _, err := recovered.Replace(Config{Enabled: false}); err != nil {
@@ -121,97 +145,52 @@ func TestPersistentConfigAtomicReloadAndBadStoredRecovery(t *testing.T) {
 	}
 }
 
-func TestCandidateParserBound(t *testing.T) {
-	lines := strings.Builder{}
-	for i := 1; i <= 5000; i++ {
-		lines.WriteString("8.8.8.8:" + strconv.Itoa(1000+i) + "\n")
+func TestLegacyConfigPreservesManualEntriesAndIgnoresDiscovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxies.json")
+	legacy := "{\"enabled\":false,\"sources\":[\"https://subscription.example/list\"],\"static\":[\"8.8.8.8:8080\"],\"max_latency_ms\":1000}"
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if got := len(parseList([]byte(lines.String()))); got != maxParsedCandidates {
-		t.Fatalf("parsed candidate count %d", got)
+	m, err := NewManager(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestMaxLatencyValidationAndDefaultSubscription(t *testing.T) {
-	defaults := DefaultConfig()
-	if defaults.MaxLatencyMS != 1000 || !reflect.DeepEqual(defaults.Sources, []string{"https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt"}) {
-		t.Fatalf("unexpected default proxy settings %#v", defaults)
+	defer m.Close()
+	status := m.Status()
+	want := Config{Enabled: false, Static: []string{"http://8.8.8.8:8080"}}
+	if status.Configured != 1 || !reflect.DeepEqual(status.Config, want) {
+		t.Fatalf("manual entries did not survive migration: %#v", status)
 	}
-	for _, limit := range []int{-1, 0, 1, 1000, 60000, 60001} {
-		config, err := validateConfig(Config{MaxLatencyMS: limit})
-		valid := limit >= 0 && limit <= 60000
-		if valid && (err != nil || config.MaxLatencyMS != limit) {
-			t.Errorf("valid max latency %d changed or rejected: config=%#v err=%v", limit, config, err)
-		}
-		if !valid && err == nil {
-			t.Errorf("invalid max latency %d accepted", limit)
-		}
+	if _, err := m.Replace(status.Config); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestStoredLatencyMigrationPreservesExplicitZeroAndCustomSources(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		field string
-		want  int
-	}{
-		{name: "legacy missing field", want: 1000},
-		{name: "explicit unlimited", field: `,"max_latency_ms":0`, want: 0},
-		{name: "custom threshold", field: `,"max_latency_ms":2400`, want: 2400},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "proxies.json")
-			data := `{"enabled":false,"sources":["https://example.com/custom-list"],"static":[]` + test.field + `}`
-			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-				t.Fatal(err)
-			}
-			config, err := readConfig(path)
-			if err != nil || config.MaxLatencyMS != test.want || !reflect.DeepEqual(config.Sources, []string{"https://example.com/custom-list"}) {
-				t.Fatalf("migration replaced explicit settings: %#v err=%v", config, err)
-			}
-		})
-	}
-}
-
-func TestMaxLatencyPersistsIncludingUnlimitedZero(t *testing.T) {
-	for _, limit := range []int{0, 1000, 60000} {
-		path := filepath.Join(t.TempDir(), "proxies.json")
-		if err := saveConfig(path, Config{MaxLatencyMS: limit}); err != nil {
-			t.Fatal(err)
-		}
-		config, err := readConfig(path)
-		if err != nil || config.MaxLatencyMS != limit {
-			t.Fatalf("latency limit %d did not survive restart: %#v err=%v", limit, config, err)
-		}
-		data, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(data), `"max_latency_ms": `+strconv.Itoa(limit)) {
-			t.Fatalf("latency limit is missing from persisted JSON: %s err=%v", data, err)
+	saved := readProxyConfigFile(t, path)
+	for _, old := range []string{"sources", "max_latency_ms", "subscription.example"} {
+		if bytes.Contains(saved, []byte(old)) {
+			t.Fatalf("stored config still contains legacy setting %q", old)
 		}
 	}
 }
 
-func TestLegacyDefaultSourceMigrationDoesNotOverrideNewExplicitSettings(t *testing.T) {
-	sources := []string{
-		"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-		"https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-		"https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+func TestManualConfigLimitsCandidateCount(t *testing.T) {
+	c := Config{Static: make([]string, maxCandidates+1)}
+	for i := range c.Static {
+		c.Static[i] = "http://8.8.8.8:8080"
 	}
-	for _, current := range []bool{false, true} {
-		path := filepath.Join(t.TempDir(), "proxies.json")
-		fields := map[string]any{"enabled": false, "sources": sources, "static": []string{}}
-		if current {
-			fields["max_latency_ms"] = 0
-		}
-		data, _ := json.Marshal(fields)
-		if err := os.WriteFile(path, data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		config, err := readConfig(path)
-		want := DefaultConfig().Sources
-		if current {
-			want = sources
-		}
-		if err != nil || !reflect.DeepEqual(config.Sources, want) {
-			t.Fatalf("source migration current=%v config=%#v err=%v", current, config, err)
-		}
+	if _, err := validateConfig(c); err == nil {
+		t.Fatal("oversized proxy list was accepted")
 	}
+	c.Static = c.Static[:maxCandidates]
+	if _, err := validateConfig(c); err != nil {
+		t.Fatalf("proxy list at the limit was rejected: %v", err)
+	}
+}
+
+func readProxyConfigFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

@@ -11,18 +11,36 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func localConnectProxy(t *testing.T, origin string, secure bool) (*httptest.Server, *atomic.Int32) {
+func newNetworkTestManager(t *testing.T) *Manager {
+	t.Helper()
+	m, err := NewManager(filepath.Join(t.TempDir(), "proxies.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	return m
+}
+func setNetworkTestConfig(t *testing.T, m *Manager, entries ...string) {
+	t.Helper()
+	if _, err := m.Replace(Config{Enabled: true, Static: entries}); err != nil {
+		t.Fatal(err)
+	}
+}
+func localConnectProxy(t *testing.T, origin string, secure bool, auth string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	count := new(atomic.Int32)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			http.Error(w, "CONNECT required", 400)
+		if r.Method != http.MethodConnect || r.Host != "example.com:443" || r.Header.Get("Proxy-Authorization") != auth {
+			t.Errorf("invalid CONNECT or authentication")
+			http.Error(w, "invalid test request", 400)
 			return
 		}
 		count.Add(1)
@@ -31,14 +49,14 @@ func localConnectProxy(t *testing.T, origin string, secure bool) (*httptest.Serv
 			http.Error(w, "test origin unavailable", 502)
 			return
 		}
-		client, _, err := w.(http.Hijacker).Hijack()
+		client, buffer, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			upstream.Close()
 			return
 		}
 		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
 		go func() { _, _ = io.Copy(client, upstream); client.Close(); upstream.Close() }()
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, buffer)
 		client.Close()
 		upstream.Close()
 	})
@@ -51,310 +69,316 @@ func localConnectProxy(t *testing.T, origin string, secure bool) (*httptest.Serv
 	t.Cleanup(proxy.Close)
 	return proxy, count
 }
-
-func TestCheckerUsesActualCONNECTTLSAndResponseCriteria(t *testing.T) {
+func trustNetworkCertificates(certificates ...*x509.Certificate) *tls.Config {
+	roots := x509.NewCertPool()
+	for _, certificate := range certificates {
+		roots.AddCert(certificate)
+	}
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+}
+func TestManualHTTPAndHTTPSProxyCONNECTAndVerifiedRoundTrip(t *testing.T) {
 	for _, secure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("https_proxy_%t", secure), func(t *testing.T) {
+		t.Run(fmt.Sprint(secure), func(t *testing.T) {
 			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/valid" {
-					w.WriteHeader(204)
-				} else {
-					fmt.Fprint(w, "wrong probe response")
+				if r.TLS == nil || r.TLS.ServerName != "example.com" || r.Header.Get("Proxy-Authorization") != "" {
+					t.Error("origin trust/SNI or proxy credential isolation broken")
 				}
+				_, _ = io.WriteString(w, "poster")
 			}))
 			defer origin.Close()
-			proxy, connects := localConnectProxy(t, origin.Listener.Addr().String(), secure)
-			m := testManager(t)
-			roots := x509.NewCertPool()
-			roots.AddCert(origin.Certificate())
+			proxy, count := localConnectProxy(t, origin.Listener.Addr().String(), secure, "Basic dXNlcjpwYXNz")
+			m := newNetworkTestManager(t)
+			scheme, endpoint := "http", "8.8.8.8:8080"
 			if secure {
-				roots.AddCert(proxy.Certificate())
+				scheme, endpoint = "https", "example.com:8443"
 			}
-			m.tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-			m.targets = []probeTarget{{url: "https://example.com/invalid", status: 204}, {url: "https://example.com/valid", status: 204}}
-			_, port, _ := net.SplitHostPort(proxy.Listener.Addr().String())
-			scheme := "http"
+			setNetworkTestConfig(t, m, scheme+"://user:pass@"+endpoint)
+			m.tlsConfig = trustNetworkCertificates(origin.Certificate())
 			if secure {
-				scheme = "https"
+				m.tlsConfig.RootCAs.AddCert(proxy.Certificate())
 			}
-			address := scheme + "://example.com:" + port
-			m.dial = func(ctx context.Context, network, got string) (net.Conn, error) {
-				if got != "example.com:"+port {
-					t.Errorf("checker bypassed proxy: %s", got)
+			m.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != endpoint {
+					t.Errorf("direct origin dial attempted: %s", address)
+					return nil, errors.New("unexpected endpoint")
 				}
 				return (&net.Dialer{}).DialContext(ctx, network, proxy.Listener.Addr().String())
 			}
-			latency, err := m.checkProxy(context.Background(), address)
-			if err != nil || latency < 1 || connects.Load() == 0 {
-				t.Fatalf("real CONNECT/TLS check failed latency=%d connects=%d err=%v", latency, connects.Load(), err)
+			request, _ := http.NewRequest(http.MethodGet, "https://example.com/image", nil)
+			response, err := m.RoundTrip(request)
+			if err != nil {
+				t.Fatal(err)
 			}
-			m.targets = []probeTarget{{url: "https://example.com/invalid", status: 204}}
-			if _, err := m.checkProxy(context.Background(), address); err == nil {
-				t.Fatal("wrong HTTP response was accepted")
+			body, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil || string(body) != "poster" || response.TLS == nil || len(response.TLS.VerifiedChains) == 0 || count.Load() != 1 {
+				t.Fatalf("real HTTPS through manual proxy failed: body=%q err=%v calls=%d", body, err, count.Load())
 			}
-			m.tlsConfig = nil
-			m.targets = []probeTarget{{url: "https://example.com/valid", status: 204}}
-			if _, err := m.checkProxy(context.Background(), address); err == nil {
-				t.Fatal("untrusted TLS certificate was accepted")
+			// DialContext must also implement CONNECT auth and detach cancellation
+			// after returning an established tunnel.
+			ctx, cancel := context.WithCancel(context.Background())
+			connection, err := m.DialContext(ctx, "tcp", "example.com:443")
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			cancel()
+			connection.Close()
+			if count.Load() != 2 {
+				t.Fatal("DialContext did not establish a second CONNECT")
 			}
 		})
 	}
 }
-
-func TestCheckerTriesSecondTargetAfterFirstTargetTimeout(t *testing.T) {
-	var first, second atomic.Int32
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/hang" {
-			first.Add(1)
-			<-r.Context().Done()
+func TestManualRoundTripRetriesTransportFailureButNeverReplaysPOST(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			var firstRequests, secondRequests atomic.Int32
+			firstOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				firstRequests.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				connection, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					connection.Close()
+				}
+			}))
+			defer firstOrigin.Close()
+			secondOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				secondRequests.Add(1)
+				_, _ = io.WriteString(w, "recovered")
+			}))
+			defer secondOrigin.Close()
+			firstProxy, firstConnects := localConnectProxy(t, firstOrigin.Listener.Addr().String(), false, "")
+			secondProxy, secondConnects := localConnectProxy(t, secondOrigin.Listener.Addr().String(), false, "")
+			m := newNetworkTestManager(t)
+			setNetworkTestConfig(t, m, "8.8.8.8:8080", "1.1.1.1:8080")
+			m.tlsConfig = trustNetworkCertificates(firstOrigin.Certificate(), secondOrigin.Certificate())
+			m.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				var endpoint string
+				switch address {
+				case "8.8.8.8:8080":
+					endpoint = firstProxy.Listener.Addr().String()
+				case "1.1.1.1:8080":
+					endpoint = secondProxy.Listener.Addr().String()
+				default:
+					t.Error("direct origin dial")
+					return nil, errors.New("forbidden")
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, endpoint)
+			}
+			var body io.Reader
+			if method == http.MethodPost {
+				body = strings.NewReader("synthetic request")
+			}
+			request, _ := http.NewRequest(method, "https://example.com/image", body)
+			if method == http.MethodPost && request.GetBody == nil {
+				t.Fatal("test requires replayable POST body")
+			}
+			response, err := m.RoundTrip(request)
+			if method == http.MethodPost {
+				if err == nil || response != nil || firstRequests.Load() != 1 || firstConnects.Load() != 1 || secondConnects.Load() != 0 || secondRequests.Load() != 0 {
+					t.Fatalf("POST replayed: error=%v first=%d second=%d", err, firstRequests.Load(), secondRequests.Load())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil || string(data) != "recovered" || firstRequests.Load() != 1 || secondRequests.Load() != 1 {
+				t.Fatalf("GET transport failover failed: %q %v", data, err)
+			}
+		})
+	}
+}
+func TestManualRoundTripRetriesFailedTLSBeforeOriginGET(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer origin.Close()
+	good, _ := localConnectProxy(t, origin.Listener.Addr().String(), false, "")
+	var badCalls atomic.Int32
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badCalls.Add(1)
+		connection, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
 			return
 		}
-		second.Add(1)
-		w.WriteHeader(http.StatusNoContent)
+		_, _ = io.WriteString(connection, "HTTP/1.1 200 Connection Established\r\n\r\nnot-a-TLS-record")
+		connection.Close()
 	}))
-	defer origin.Close()
-	proxy, _ := localConnectProxy(t, origin.Listener.Addr().String(), false)
-	m := testManager(t)
-	roots := x509.NewCertPool()
-	roots.AddCert(origin.Certificate())
-	m.tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-	m.probeTimeout = 100 * time.Millisecond
-	m.targets = []probeTarget{{url: "https://example.com/hang", status: 204}, {url: "https://example.com/valid", status: 204}}
-	m.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, proxy.Listener.Addr().String())
+	defer bad.Close()
+	m := newNetworkTestManager(t)
+	setNetworkTestConfig(t, m, "8.8.8.8:8080", "1.1.1.1:8080")
+	m.tlsConfig = trustNetworkCertificates(origin.Certificate())
+	m.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		endpoint := good.Listener.Addr().String()
+		if address == "8.8.8.8:8080" {
+			endpoint = bad.Listener.Addr().String()
+		} else if address != "1.1.1.1:8080" {
+			t.Error("direct origin dial")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, endpoint)
 	}
-	_, port, _ := net.SplitHostPort(proxy.Listener.Addr().String())
-	latency, err := m.checkProxy(context.Background(), "http://8.8.8.8:"+port)
-	if err != nil || latency < 1 || first.Load() != 1 || second.Load() != 1 {
-		t.Fatalf("second target was starved: latency=%d first=%d second=%d err=%v", latency, first.Load(), second.Load(), err)
-	}
-}
-
-func TestDialContextBuildsHTTPAndHTTPSProxyTunnels(t *testing.T) {
-	for _, secure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("https_proxy_%t", secure), func(t *testing.T) {
-			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "tunnel worked") }))
-			defer origin.Close()
-			proxy, connects := localConnectProxy(t, origin.Listener.Addr().String(), secure)
-			m := testManager(t)
-			roots := x509.NewCertPool()
-			roots.AddCert(origin.Certificate())
-			if secure {
-				roots.AddCert(proxy.Certificate())
-			}
-			m.tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-			_, port, _ := net.SplitHostPort(proxy.Listener.Addr().String())
-			scheme := "http"
-			if secure {
-				scheme = "https"
-			}
-			address := scheme + "://example.com:" + port
-			m.items[address] = Item{Address: address, CheckedAt: time.Now()}
-			m.dial = func(ctx context.Context, network, got string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, proxy.Listener.Addr().String())
-			}
-			conn, err := m.DialContext(context.Background(), "tcp", "example.com:443")
-			if err != nil {
-				t.Fatal(err)
-			}
-			tlsConn := tls.Client(conn, &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12})
-			defer tlsConn.Close()
-			if err := tlsConn.Handshake(); err != nil {
-				t.Fatal(err)
-			}
-			_, _ = io.WriteString(tlsConn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-			resp, err := http.ReadResponse(bufio.NewReader(tlsConn), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			if string(body) != "tunnel worked" || connects.Load() != 1 {
-				t.Fatalf("tunnel response=%q CONNECTs=%d", body, connects.Load())
-			}
-		})
-	}
-}
-
-func TestTunnelPreservesBufferedBytesAndCancelsBlockedCONNECT(t *testing.T) {
-	m := testManager(t)
-	m.dial = func(context.Context, string, string) (net.Conn, error) {
-		client, server := net.Pipe()
-		go func() {
-			defer server.Close()
-			_, _ = http.ReadRequest(bufio.NewReader(server))
-			_, _ = io.WriteString(server, "HTTP/1.1 200 Connection Established\r\n\r\nHELLO")
-		}()
-		return client, nil
-	}
-	conn, err := m.openProxyTunnel(context.Background(), "http://8.8.8.8:8080", "example.com:443")
+	request, _ := http.NewRequest(http.MethodGet, "https://example.com/image", http.NoBody)
+	response, err := m.RoundTrip(request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := make([]byte, 5)
-	_, err = io.ReadFull(conn, data)
-	conn.Close()
-	if err != nil || string(data) != "HELLO" {
-		t.Fatalf("buffered bytes lost: %q %v", data, err)
-	}
-	done := make(chan struct{})
-	m.dial = func(context.Context, string, string) (net.Conn, error) {
-		client, server := net.Pipe()
-		go func() { defer close(done); defer server.Close(); _, _ = io.Copy(io.Discard, server) }()
-		return client, nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if conn, err := m.openProxyTunnel(ctx, "http://8.8.8.8:8080", "example.com:443"); err == nil {
-		conn.Close()
-		t.Fatal("blocked CONNECT ignored cancellation")
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("cancelled CONNECT leaked its socket")
+	data, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || string(data) != "ok" || badCalls.Load() != 1 {
+		t.Fatal("failed origin TLS did not select the next manual proxy")
 	}
 }
-
-func TestRoundTripGETNoBodyFailoverButNeverReplaysPOST(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		t.Run(method, func(t *testing.T) {
-			m := testManager(t)
-			m.items["http://8.8.8.8:8080"] = Item{Address: "http://8.8.8.8:8080", CheckedAt: time.Now(), LatencyMS: 1}
-			m.items["http://1.1.1.1:8080"] = Item{Address: "http://1.1.1.1:8080", CheckedAt: time.Now(), LatencyMS: 2}
-			var dials atomic.Int32
-			m.dial = func(_ context.Context, _, address string) (net.Conn, error) {
-				dials.Add(1)
-				if address == "8.8.8.8:8080" {
-					return nil, errors.New("injected first proxy failure")
-				}
-				if address != "1.1.1.1:8080" {
-					t.Errorf("direct fallback attempted: %s", address)
-					return nil, errors.New("unexpected address")
-				}
+func TestManualResponseBodyOutlivesHeaderAttemptTimer(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		time.Sleep(120 * time.Millisecond)
+		_, _ = io.WriteString(w, "delayed")
+	}))
+	defer origin.Close()
+	proxy, _ := localConnectProxy(t, origin.Listener.Addr().String(), false, "")
+	m := newNetworkTestManager(t)
+	setNetworkTestConfig(t, m, "8.8.8.8:8080")
+	m.attemptTimeout = 60 * time.Millisecond
+	m.tlsConfig = trustNetworkCertificates(origin.Certificate())
+	m.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, proxy.Listener.Addr().String())
+	}
+	request, _ := http.NewRequest(http.MethodGet, "https://example.com/image", nil)
+	response, err := m.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || string(data) != "delayed" {
+		t.Fatalf("header timer killed a healthy body: %q %v", data, err)
+	}
+}
+func TestManualTunnelBufferedBytesAndBlockedCONNECTCancellation(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprint(blocked), func(t *testing.T) {
+			m := newNetworkTestManager(t)
+			setNetworkTestConfig(t, m, "8.8.8.8:8080")
+			serverDone := make(chan struct{})
+			m.dial = func(context.Context, string, string) (net.Conn, error) {
 				client, server := net.Pipe()
 				go func() {
+					defer close(serverDone)
 					defer server.Close()
-					r, err := http.ReadRequest(bufio.NewReader(server))
-					if err == nil && !r.URL.IsAbs() {
-						t.Error("HTTP origin was reached directly")
+					_, err := http.ReadRequest(bufio.NewReader(server))
+					if err != nil {
+						return
 					}
-					_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied")
+					if blocked {
+						_, _ = io.Copy(io.Discard, server)
+						return
+					}
+					_, _ = io.WriteString(server, "HTTP/1.1 200 Connection Established\r\n\r\ntail")
 				}()
 				return client, nil
 			}
-			req, _ := http.NewRequest(method, "http://example.com/file", nil)
-			req.Body = http.NoBody
-			if method == http.MethodPost {
-				req, _ = http.NewRequest(method, "http://example.com/file", strings.NewReader("replayable but non-idempotent"))
-			}
-			resp, err := m.RoundTrip(req)
-			if method == http.MethodPost {
-				if err == nil || dials.Load() != 1 {
-					t.Fatalf("POST retried: dials=%d err=%v", dials.Load(), err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if string(body) != "proxied" || dials.Load() != 2 || m.Status().Available != 1 {
-				t.Fatalf("GET failover body=%q calls=%d status=%#v", body, dials.Load(), m.Status())
-			}
-		})
-	}
-}
-
-func TestSourceFetchHTTPSBoundsAndRedirectSSRF(t *testing.T) {
-	for _, mode := range []string{"oversized", "private_redirect", "list"} {
-		t.Run(mode, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch mode {
-				case "oversized":
-					fmt.Fprint(w, strings.Repeat("x", maxSourceBytes+1))
-				case "private_redirect":
-					http.Redirect(w, r, "https://127.0.0.1/private", 302)
-				default:
-					fmt.Fprint(w, "8.8.8.8:8080\n127.0.0.1:80\n")
-				}
-			}))
-			defer server.Close()
-			m := testManager(t)
-			roots := x509.NewCertPool()
-			roots.AddCert(server.Certificate())
-			m.tlsConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-			m.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-			}
-			list, err := m.fetchSource(context.Background(), "https://example.com/proxies.txt")
-			if mode != "list" {
+			ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+			connection, err := m.DialContext(ctx, "tcp", "example.com:443")
+			cancel()
+			if blocked {
 				if err == nil {
-					t.Fatalf("unsafe source response %s was accepted", mode)
+					connection.Close()
+					t.Fatal("blocked CONNECT succeeded")
 				}
-				return
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(connection)
+				connection.Close()
+				if err != nil || string(data) != "tail" {
+					t.Fatalf("buffered CONNECT data lost: %q %v", data, err)
+				}
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(list) != 1 || list[0] != "http://8.8.8.8:8080" {
-				t.Fatalf("public list %v", list)
+			select {
+			case <-serverDone:
+			case <-time.After(time.Second):
+				t.Fatal("proxy socket leaked")
 			}
 		})
 	}
-	if validSourceURL("https://127.0.0.1/private") {
-		t.Fatal("private redirect URL accepted")
+}
+func TestManualPublicEndpointPinningAndDestinationGuards(t *testing.T) {
+	var calls atomic.Int32
+	_, err := dialResolvedPublic(context.Background(), "tcp", "443", []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("127.0.0.1")}, func(context.Context, string, string) (net.Conn, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected")
+	})
+	if err == nil || calls.Load() != 0 {
+		t.Fatal("mixed DNS answers reached an endpoint")
+	}
+	_, _ = dialResolvedPublic(context.Background(), "tcp", "443", []netip.Addr{netip.MustParseAddr("8.8.8.8")}, func(_ context.Context, _, address string) (net.Conn, error) {
+		if address != "8.8.8.8:443" {
+			t.Fatal("unpinned host dial")
+		}
+		calls.Add(1)
+		return nil, errors.New("injected")
+	})
+	m := newNetworkTestManager(t)
+	setNetworkTestConfig(t, m, "http://user:secret@8.8.8.8:8080")
+	m.dial = func(context.Context, string, string) (net.Conn, error) {
+		calls.Add(1)
+		return nil, errors.New("raw secret user:secret@8.8.8.8")
+	}
+	before := calls.Load()
+	for _, target := range []string{"127.0.0.1:443", "[::1]:443", "router.local:443", "metadata.google.internal:80", "localhost:443"} {
+		if _, err := m.DialContext(context.Background(), "tcp", target); err == nil {
+			t.Fatal("private target accepted")
+		}
+	}
+	if calls.Load() != before {
+		t.Fatal("private target attempted a network connection")
+	}
+	_, err = m.DialContext(context.Background(), "tcp", "example.com:443")
+	if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "8.8.8.8") {
+		t.Fatal("proxy credentials/endpoint escaped through error")
 	}
 }
 
-func TestParentCancellationDoesNotRemoveHealthyProxy(t *testing.T) {
-	for _, kind := range []string{"http", "connect"} {
-		t.Run(kind, func(t *testing.T) {
-			m := testManager(t)
-			address := "http://8.8.8.8:8080"
-			m.items[address] = Item{Address: address, CheckedAt: time.Now()}
-			entered := make(chan struct{})
-			m.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
-				close(entered)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				if kind == "connect" {
-					conn, err := m.DialContext(ctx, "tcp", "example.com:443")
-					if conn != nil {
-						conn.Close()
-					}
-					done <- err
-				} else {
-					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/file", nil)
-					resp, err := m.RoundTrip(req)
-					if resp != nil {
-						resp.Body.Close()
-					}
-					done <- err
+func TestManualDeadlineDuringFirstAttemptStillAdvancesLongList(t *testing.T) {
+	for _, roundTrip := range []bool{false, true} {
+		t.Run(fmt.Sprint(roundTrip), func(t *testing.T) {
+			m := newNetworkTestManager(t)
+			setNetworkTestConfig(t, m, "8.8.8.8:8080", "1.1.1.1:8080", "9.9.9.9:8080", "8.8.4.4:8080")
+			var calls atomic.Int32
+			addresses := make(chan string, 8)
+			m.dial = func(ctx context.Context, _, address string) (net.Conn, error) {
+				addresses <- address
+				if calls.Add(1) == 1 {
+					<-ctx.Done()
+					return nil, ctx.Err()
 				}
-			}()
-			select {
-			case <-entered:
-			case <-time.After(time.Second):
-				t.Fatal("proxy dial never began")
+				return nil, errors.New("injected unavailable manual proxy")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+			if roundTrip {
+				request, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com/image", nil)
+				_, _ = m.RoundTrip(request)
+			} else {
+				_, _ = m.DialContext(ctx, "tcp", "example.com:443")
 			}
 			cancel()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("cancellation result: %v", err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("cancellation did not stop request")
+			if first := <-addresses; first != "8.8.8.8:8080" {
+				t.Fatal("first request did not respect manual order")
 			}
-			if m.Status().Available != 1 {
-				t.Fatal("caller cancellation marked healthy proxy broken")
+			_, _ = m.DialContext(context.Background(), "tcp", "example.com:443")
+			for _, want := range []string{"1.1.1.1:8080", "9.9.9.9:8080", "8.8.4.4:8080"} {
+				select {
+				case got := <-addresses:
+					if got != want {
+						t.Fatalf("expired attempt stalled manual-list progress: got %s want %s", got, want)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("later manual entries were never attempted")
+				}
 			}
 		})
 	}

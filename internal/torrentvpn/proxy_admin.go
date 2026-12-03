@@ -18,25 +18,21 @@ type ProxyControlOptions struct {
 
 type proxyAdminStatus struct {
 	proxycheck.Status
-	ActiveRoute   string     `json:"active_route"`
-	VPNConfigured bool       `json:"vpn_configured"`
-	VPNRetryAt    *time.Time `json:"vpn_retry_at,omitempty"`
+	ActiveRoute   string `json:"active_route"`
+	VPNConfigured bool   `json:"vpn_configured"`
 }
 
 func (o ProxyControlOptions) status(manager *Manager) proxyAdminStatus {
 	status := proxyAdminStatus{Status: o.Pool.Status(), ActiveRoute: "unavailable"}
 	status.VPNConfigured = manager.Status().Configured
-	var retryAt time.Time
 	if o.Router != nil {
-		status.VPNConfigured, retryAt = o.Router.VPNStatus()
+		status.VPNConfigured, _ = o.Router.VPNStatus()
 	}
-	if status.VPNConfigured && !time.Now().Before(retryAt) {
+	// This is the configured priority, not the result of a connectivity check.
+	if status.VPNConfigured {
 		status.ActiveRoute = "vpn"
-	} else if status.Config.Enabled && status.Available > 0 {
+	} else if status.Config.Enabled && status.Configured > 0 {
 		status.ActiveRoute = "proxy"
-	}
-	if time.Now().Before(retryAt) {
-		status.VPNRetryAt = &retryAt
 	}
 	return status
 }
@@ -55,7 +51,7 @@ func registerProxyAdmin(mux *http.ServeMux, auth *remoteauth.Client, manager *Ma
 			return false
 		}
 		if options.Pool == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "Сервис проверки прокси не настроен"})
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "Настройки резервных прокси недоступны"})
 			return false
 		}
 		return true
@@ -86,16 +82,5 @@ func registerProxyAdmin(mux *http.ServeMux, auth *remoteauth.Client, manager *Ma
 			return
 		}
 		writeJSON(w, http.StatusOK, options.status(manager))
-	})
-	mux.HandleFunc("POST /api/admin/proxies/refresh", func(w http.ResponseWriter, r *http.Request) {
-		if !allowed(w, r, true) {
-			return
-		}
-		if !options.Pool.Status().Config.Enabled {
-			writeJSON(w, http.StatusConflict, map[string]string{"message": "Сначала включите резервные прокси"})
-			return
-		}
-		options.Pool.Refresh()
-		writeJSON(w, http.StatusAccepted, options.status(manager))
 	})
 }

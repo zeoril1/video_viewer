@@ -68,7 +68,7 @@ services:
       # Catalogue metadata and Torznab search use direct connections.
       TORRENT_PROXY_URL: http://torrent-vpn:8888
       # Posters retain their VPN route independently of ordinary API requests.
-      POSTER_PROXY_URL: http://torrent-vpn:8888
+      POSTER_FETCH_URL: http://torrent-vpn:8085/internal/poster
       DATABASE_URL: ${DATABASE_URL:-postgres://video_viewer:video_viewer@db:5432/video_viewer?sslmode=disable}
       # Дата релиза относится к календарному дню сервера.
       TZ: ${TZ:-Europe/Moscow}
@@ -303,7 +303,7 @@ services:
   # сам хранит доступы, решает капчу при настройке и обходит Cloudflare. ---
   # Isolated userspace WireGuard tunnel: no host routes, NET_ADMIN or Docker
   # socket. The admin API persists wg0.conf and proxy fallback settings in its
-  # private volume; the proxy checker refreshes its public lists every 5 minutes.
+  # private volume. Backup proxies are entered manually in the admin panel.
   torrent-vpn:
     build:
       context: .

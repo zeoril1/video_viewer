@@ -5,10 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,65 +15,29 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/zeoril1/video_viewer/internal/vless"
 )
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
+type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 
 var errEndpointDNS = errors.New("public endpoint DNS failed")
 var errNonPublicEndpoint = errors.New("public endpoint DNS returned a private or reserved address")
-
-type probeFailure struct{ kinds []string }
-
-func (e *probeFailure) Error() string {
-	return "HTTPS CONNECT/TLS probe failed: " + strings.Join(e.kinds, "+")
-}
-
-func probeErrorKind(err error) string {
-	if errors.Is(err, errNonPublicEndpoint) {
-		return "nonpublic_endpoint"
-	}
-	if errors.Is(err, errEndpointDNS) {
-		return "dns"
-	}
-	if errors.Is(err, context.Canceled) {
-		return "cancelled"
-	}
-	var timeout net.Error
-	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout() {
-		return "timeout"
-	}
-	var verification *tls.CertificateVerificationError
-	var authority x509.UnknownAuthorityError
-	var hostname x509.HostnameError
-	var invalid x509.CertificateInvalidError
-	var record tls.RecordHeaderError
-	if errors.As(err, &verification) || errors.As(err, &authority) || errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &record) {
-		return "tls"
-	}
-	var dns *net.DNSError
-	if errors.As(err, &dns) {
-		return "dns"
-	}
-	return "connect_or_protocol"
-}
+var errProxyProtocol = errors.New("Некорректный ответ прокси")
 
 func dialPublic(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || !publicHost(host) {
-		return nil, errors.New("invalid public endpoint")
+		return nil, errNonPublicEndpoint
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, errEndpointDNS
 	}
-	return dialResolvedPublic(ctx, network, port, ips, (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
+	return dialResolvedPublic(ctx, network, port, ips, (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
 }
-
 func dialResolvedPublic(ctx context.Context, network, port string, ips []netip.Addr, dial dialFunc) (net.Conn, error) {
 	if len(ips) == 0 {
-		return nil, errors.New("public endpoint DNS returned no addresses")
+		return nil, errEndpointDNS
 	}
 	for _, ip := range ips {
 		if !publicIP(ip) {
@@ -83,123 +46,76 @@ func dialResolvedPublic(ctx context.Context, network, port string, ips []netip.A
 	}
 	var last error
 	for _, ip := range ips {
-		conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		connection, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
-			return conn, nil
+			return connection, nil
 		}
 		last = err
 	}
 	return nil, last
 }
-
-func (m *Manager) proxyTransport(raw string) *http.Transport {
-	if isVLESS(raw) {
-		return m.vlessTransport(raw)
-	}
-	u, _ := url.Parse(raw)
-	return &http.Transport{
-		Proxy: http.ProxyURL(u), DialContext: m.dial,
-		TLSClientConfig: m.tlsConfig, TLSHandshakeTimeout: 5 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second, MaxResponseHeaderBytes: 32 << 10,
-		MaxIdleConns: 8, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second,
-		ForceAttemptHTTP2: false,
-	}
-}
-
-type probeTarget struct {
-	url      string
-	status   int
-	contains []string
-}
-
-var probeTargets = []probeTarget{
-	{url: "https://www.google.com/generate_204", status: http.StatusNoContent},
-	{url: "https://www.cloudflare.com/cdn-cgi/trace", status: http.StatusOK, contains: []string{"ip=", "tls=TLS"}},
-}
-
-func (m *Manager) checkProxy(ctx context.Context, address string) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	transport := m.proxyTransport(address)
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	var kinds []string
-	for _, target := range m.targets {
-		started := time.Now()
-		targetCtx, targetCancel := context.WithTimeout(ctx, m.probeTimeout)
-		req, err := http.NewRequestWithContext(targetCtx, http.MethodGet, target.url, nil)
-		if err != nil {
-			targetCancel()
-			kinds = append(kinds, "request")
-			continue
-		}
-		req.Header.Set("User-Agent", "video-viewer-proxy-check/1")
-		resp, err := client.Do(req)
-		if err != nil {
-			targetCancel()
-			if errors.Is(err, vless.ErrBusy) {
-				return 0, vless.ErrBusy
-			}
-			kinds = append(kinds, probeErrorKind(err))
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
-		_ = resp.Body.Close()
-		targetCancel()
-		valid := readErr == nil && len(body) <= 4096 && resp.TLS != nil && resp.TLS.HandshakeComplete && resp.StatusCode == target.status
-		if target.status == http.StatusNoContent {
-			valid = valid && len(body) == 0
-		}
-		for _, part := range target.contains {
-			valid = valid && bytes.Contains(body, []byte(part))
-		}
-		if valid {
-			return max(1, time.Since(started).Milliseconds()), nil
-		}
-		kind := "content"
-		if readErr != nil {
-			kind = probeErrorKind(readErr)
-		} else if resp.TLS == nil || !resp.TLS.HandshakeComplete {
-			kind = "tls"
-		} else if resp.StatusCode != target.status {
-			kind = "http_status"
-		}
-		kinds = append(kinds, kind)
-	}
-	return 0, &probeFailure{kinds: kinds}
-}
-
-func (m *Manager) fetchSource(ctx context.Context, source string) ([]string, error) {
-	if !validSourceURL(source) {
-		return nil, errors.New("invalid proxy source")
-	}
-	transport := &http.Transport{DialContext: m.dial, TLSClientConfig: m.tlsConfig, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 8 * time.Second, MaxResponseHeaderBytes: 32 << 10}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || !validSourceURL(r.URL.String()) {
-			return errors.New("unsafe source redirect")
-		}
-		return nil
-	}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+func (m *Manager) endpointDial(ctx context.Context, network, address string, generation uint64) (net.Conn, error) {
+	connection, err := m.dial(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, errors.New("proxy list fetch failed")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("proxy list HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes+1))
-	if err != nil || len(data) > maxSourceBytes {
-		return nil, errors.New("proxy list exceeds 1 MiB or could not be read")
-	}
-	return parseList(data), nil
+	return m.track(connection, generation)
 }
 
+// net/http can detach a connection dial from the individual request. Keep
+// that work bounded, generation-scoped, and included in Manager.Close's wait.
+func (m *Manager) transportDial(ctx context.Context, configCtx context.Context, generation uint64, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	m.mu.Lock()
+	if m.closed || m.generation != generation {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	defer m.wg.Done()
+	ctx, cancel := context.WithTimeout(ctx, routeAttemptTimeout)
+	stop := context.AfterFunc(configCtx, cancel)
+	defer func() { stop(); cancel() }()
+	if configCtx.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	return dial(ctx)
+}
+
+func (m *Manager) proxyTransport(raw string, generation uint64, configCtx context.Context) *http.Transport {
+	u, _ := url.Parse(raw)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if m.tlsConfig != nil {
+		cfg = m.tlsConfig.Clone()
+	}
+	cfg.InsecureSkipVerify = false
+	transport := &http.Transport{
+		TLSClientConfig: cfg, TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 3 * time.Second,
+		MaxResponseHeaderBytes: 32 << 10, MaxIdleConns: 8, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second, ForceAttemptHTTP2: false,
+	}
+	if u.Scheme == "http" || u.Scheme == "https" {
+		transport.Proxy = http.ProxyURL(u)
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address != u.Host {
+				return nil, ErrUnavailable
+			}
+			return m.transportDial(ctx, configCtx, generation, func(ctx context.Context) (net.Conn, error) {
+				return m.endpointDial(ctx, network, address, generation)
+			})
+		}
+	} else {
+		transport.Proxy = nil
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return m.transportDial(ctx, configCtx, generation, func(ctx context.Context) (net.Conn, error) {
+				return m.openManualTunnel(ctx, raw, network, address, generation)
+			})
+		}
+	}
+	return transport
+}
 func validDestination(address string) bool {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || !publicHost(host) {
@@ -208,87 +124,8 @@ func validDestination(address string) bool {
 	n, err := strconv.Atoi(port)
 	return err == nil && n >= 1 && n <= 65535
 }
-
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
-
-// openProxyTunnel writes only CONNECT before returning the connection. The
-// caller performs the origin TLS handshake and owns the returned tunnel.
-func (m *Manager) openProxyTunnel(ctx context.Context, proxy, destination string) (net.Conn, error) {
-	u, err := url.Parse(proxy)
-	if err != nil || !validDestination(destination) {
-		return nil, errors.New("invalid proxy tunnel endpoint")
-	}
-	conn, err := m.dial(ctx, "tcp", u.Host)
-	if err != nil {
-		return nil, err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = conn.Close()
-		}
-	}()
-	rawConn := conn
-	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
-	defer stop()
-	deadline := time.Now().Add(5 * time.Second)
-	if d, has := ctx.Deadline(); has && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-	if u.Scheme == "https" {
-		cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.Hostname()}
-		if m.tlsConfig != nil {
-			cfg = m.tlsConfig.Clone()
-			cfg.ServerName = u.Hostname()
-		}
-		tlsConn := tls.Client(conn, cfg)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return nil, err
-		}
-		conn = tlsConn
-	}
-	if _, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: video-viewer-proxy/1\r\n\r\n", destination, destination); err != nil {
-		return nil, err
-	}
-	reader := bufio.NewReader(conn)
-	header := make([]byte, 0, 1024)
-	for len(header) < 16<<10 {
-		b, readErr := reader.ReadByte()
-		if readErr != nil {
-			return nil, readErr
-		}
-		header = append(header, b)
-		if len(header) >= 4 && bytes.Equal(header[len(header)-4:], []byte("\r\n\r\n")) {
-			break
-		}
-	}
-	if !bytes.HasSuffix(header, []byte("\r\n\r\n")) {
-		return nil, errors.New("proxy CONNECT headers too large")
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(header)), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		return nil, errors.New("invalid proxy CONNECT response")
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("proxy CONNECT HTTP %d", resp.StatusCode)
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	_ = conn.SetDeadline(time.Time{})
-	ok = true
-	return &bufferedConn{Conn: conn, reader: reader}, nil
-}
-
 func requestDestination(r *http.Request) bool {
-	if r == nil || r.URL == nil || (r.URL.Scheme != "http" && r.URL.Scheme != "https") || r.URL.User != nil {
+	if r == nil || r.URL == nil || (r.URL.Scheme != "http" && r.URL.Scheme != "https") || r.URL.User != nil || r.URL.Opaque != "" {
 		return false
 	}
 	port := r.URL.Port()
@@ -299,4 +136,135 @@ func requestDestination(r *http.Request) bool {
 		}
 	}
 	return validDestination(net.JoinHostPort(r.URL.Hostname(), port)) && !strings.ContainsAny(r.Host, "\r\n")
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func (m *Manager) openManualTunnel(ctx context.Context, raw, network, destination string, generation uint64) (net.Conn, error) {
+	if !validDestination(destination) {
+		return nil, errProxyProtocol
+	}
+	if isVLESS(raw) {
+		connection, err := m.vless.DialContext(ctx, raw, network, destination)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			_ = connection.Close()
+			return nil, ctx.Err()
+		}
+		return m.track(connection, generation)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errProxyProtocol
+	}
+	// Classic SOCKS4 has no hostname field. Resolve only for this explicit
+	// scheme; SOCKS4a and both SOCKS5 spellings keep destination DNS remote.
+	if u.Scheme == "socks4" {
+		host, port, _ := net.SplitHostPort(destination)
+		ip, parseErr := netip.ParseAddr(host)
+		if parseErr != nil {
+			ips, lookupErr := m.lookup(ctx, "ip4", host)
+			if lookupErr != nil || len(ips) == 0 {
+				return nil, errEndpointDNS
+			}
+			for _, candidate := range ips {
+				if !candidate.Is4() || !publicIP(candidate) {
+					return nil, errNonPublicEndpoint
+				}
+			}
+			ip = ips[0]
+		}
+		if !ip.Is4() {
+			return nil, errProxyProtocol
+		}
+		destination = net.JoinHostPort(ip.String(), port)
+	}
+	connection, err := m.endpointDial(ctx, "tcp", u.Host, generation)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = connection.Close()
+		}
+	}()
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	deadline := time.Now().Add(routeAttemptTimeout)
+	if d, has := ctx.Deadline(); has && d.Before(deadline) {
+		deadline = d
+	}
+	_ = connection.SetDeadline(deadline)
+	var tunnel net.Conn = connection
+	switch u.Scheme {
+	case "http", "https":
+		if u.Scheme == "https" {
+			cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+			if m.tlsConfig != nil {
+				cfg = m.tlsConfig.Clone()
+			}
+			cfg.ServerName = u.Hostname()
+			cfg.InsecureSkipVerify = false
+			secured := tls.Client(connection, cfg)
+			if err := secured.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			tunnel = secured
+		}
+		auth := ""
+		if u.User != nil {
+			password, _ := u.User.Password()
+			auth = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password)) + "\r\n"
+		}
+		if _, err := fmt.Fprintf(tunnel, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: video-viewer-proxy/1\r\n%s\r\n", destination, destination, auth); err != nil {
+			return nil, err
+		}
+		reader := bufio.NewReader(tunnel)
+		header := make([]byte, 0, 1024)
+		for len(header) < 16<<10 {
+			b, readErr := reader.ReadByte()
+			if readErr != nil {
+				return nil, readErr
+			}
+			header = append(header, b)
+			if bytes.HasSuffix(header, []byte("\r\n\r\n")) {
+				break
+			}
+		}
+		if !bytes.HasSuffix(header, []byte("\r\n\r\n")) {
+			return nil, errProxyProtocol
+		}
+		response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(header)), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			return nil, errProxyProtocol
+		}
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return nil, errProxyProtocol
+		}
+		tunnel = &bufferedConn{Conn: tunnel, reader: reader}
+	case "socks4", "socks4a", "socks5", "socks5h":
+		if err := openSOCKSTunnel(ctx, tunnel, u, destination); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errProxyProtocol
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !stop() && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	_ = tunnel.SetDeadline(time.Time{})
+	ok = true
+	return tunnel, nil
 }

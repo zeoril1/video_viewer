@@ -16,7 +16,6 @@ func TestProxyAdminRoutesUseVPNControlService(t *testing.T) {
 	for _, endpoint := range []struct{ method, path string }{
 		{http.MethodGet, "/api/admin/proxies"},
 		{http.MethodPut, "/api/admin/proxies"},
-		{http.MethodPost, "/api/admin/proxies/refresh"},
 	} {
 		t.Run(endpoint.method+endpoint.path, func(t *testing.T) {
 			calls := 0
@@ -42,5 +41,28 @@ func TestProxyAdminRoutesUseVPNControlService(t *testing.T) {
 				t.Fatalf("forwarding calls=%d status=%d headers=%v", calls, w.Code, w.Header())
 			}
 		})
+	}
+}
+
+func TestRetiredProxyChecksAndInternalPosterAreNotForwarded(t *testing.T) {
+	upstreamCalls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		upstreamCalls++
+	}))
+	defer upstream.Close()
+	handler := NewServer(Config{WebDir: t.TempDir(), CatalogURL: upstream.URL, StreamURL: upstream.URL,
+		AuthURL: upstream.URL, TorrentVPNURL: upstream.URL})
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/api/admin/proxies/refresh"},
+		{http.MethodPost, "/api/admin/proxies/check"},
+		{http.MethodGet, "/internal/poster?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw92%2Fposter.jpg"},
+	} {
+		r := httptest.NewRequest(route.method, route.path, nil)
+		r.AddCookie(&http.Cookie{Name: "video_viewer_session", Value: "admin"})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound || upstreamCalls != 0 {
+			t.Fatalf("retired/internal route %s %s: status=%d upstream_calls=%d", route.method, route.path, w.Code, upstreamCalls)
+		}
 	}
 }

@@ -48,6 +48,7 @@ func main() {
 		proxyMax        = flag.Int("proxy-max-attempts", envInt("PROXY_MAX_ATTEMPTS", 3), "proxy failover attempts per request")
 		torrentProxy    = flag.String("torrent-proxy", os.Getenv("TORRENT_PROXY_URL"), "VPN HTTP proxy for external .torrent downloads only")
 		posterProxy     = flag.String("poster-proxy", envOr("POSTER_PROXY_URL", os.Getenv("HTTPS_PROXY")), "VPN HTTP proxy for poster images")
+		posterFetch     = flag.String("poster-fetch", os.Getenv("POSTER_FETCH_URL"), "internal VPN service URL for poster images with HTTPS fallback")
 	)
 	flag.Parse()
 	torrentClient, err := httpx.VPNHTTPClient(*torrentProxy)
@@ -158,6 +159,7 @@ func main() {
 		TMDB:           tmdbClient,
 		Magnet:         jackettProv,
 		PosterProxyURL: *posterProxy,
+		PosterFetchURL: *posterFetch,
 		Context:        ctx, // родитель фоновых задач — останавливаются при shutdown
 	})
 
