@@ -272,10 +272,16 @@ func TestVPNCheckSharesDNSAndTCPBudgetAndKeepsAddressOrder(t *testing.T) {
 }
 
 func TestVPNCheckDetectsTLSBlackholeAndClosesSocket(t *testing.T) {
-	peerDone := make(chan struct{})
+	peerDone := make(chan struct{}, 2)
+	var dials atomic.Int32
 	network := &diagnosticTestTunnel{lookup: func(context.Context, string) ([]string, error) { return []string{"203.0.113.19"}, nil }, dial: func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
 		client, peer := net.Pipe()
-		go func() { defer close(peerDone); defer peer.Close(); _, _ = io.Copy(io.Discard, peer) }()
+		go func() {
+			defer func() { peerDone <- struct{}{} }()
+			defer peer.Close()
+			_, _ = io.Copy(io.Discard, peer)
+		}()
 		return client, nil
 	}}
 	m := newDiagnosticTestManager(t, network)
@@ -287,10 +293,15 @@ func TestVPNCheckDetectsTLSBlackholeAndClosesSocket(t *testing.T) {
 		t.Fatalf("TLS blackhole was not bounded: %s %v", result.Message, err)
 	}
 	assertCheckSteps(t, result, "ok", "ok", "error", "skipped")
-	select {
-	case <-peerDone:
-	case <-time.After(time.Second):
-		t.Fatal("TLS timeout leaked its socket")
+	if dials.Load() != 2 || result.Steps[2].Comparison == nil || result.Steps[2].Comparison.Status != "error" {
+		t.Fatal("silent TLS did not perform the bounded comparison")
+	}
+	for i := int32(0); i < dials.Load(); i++ {
+		select {
+		case <-peerDone:
+		case <-time.After(time.Second):
+			t.Fatal("TLS timeout leaked its socket")
+		}
 	}
 }
 

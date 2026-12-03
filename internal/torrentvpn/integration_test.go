@@ -1,6 +1,7 @@
 package torrentvpn
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -164,6 +165,32 @@ func TestWireGuardProxyCarriesHTTPHTTPSAndDNSInsideTunnel(t *testing.T) {
 		t.Fatalf("encrypted VPN diagnostic failed: %s %v", result.Message, err)
 	}
 	assertCheckSteps(t, result, "ok", "ok", "ok", "ok")
+	// The comparison preserves the same verified TLS and image request inside
+	// the encrypted peer; only the first ClientHello record framing changes.
+	fragmentCtx, cancelFragment := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFragment()
+	fragmentTCP, err := m.DialContext(fragmentCtx, "tcp", net.JoinHostPort(serverIP.String(), "443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fragmentTCP.Close()
+	fragmentTLS, fragmentTraffic, applied, err := diagnosticHandshake(fragmentCtx, fragmentTCP, roots, true)
+	if err != nil || !applied || fragmentTraffic.ReceivedBytes == 0 {
+		t.Fatalf("fragmented verified TLS did not cross WireGuard: applied=%v err=%v", applied, err)
+	}
+	fragmentRequest, _ := http.NewRequestWithContext(fragmentCtx, http.MethodGet, "https://"+diagnosticHost+diagnosticImagePath, nil)
+	if err := fragmentRequest.Write(fragmentTLS); err != nil {
+		t.Fatal(err)
+	}
+	fragmentResponse, err := http.ReadResponse(bufio.NewReader(fragmentTLS), fragmentRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragmentBody, err := io.ReadAll(fragmentResponse.Body)
+	_ = fragmentResponse.Body.Close()
+	if err != nil || fragmentResponse.StatusCode != http.StatusOK || string(fragmentBody) != string(imageBody) {
+		t.Fatal("fragmented TLS did not return the test image")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	oldConnection, err := m.DialContext(ctx, "tcp", "torrent.test:80")
 	cancel()

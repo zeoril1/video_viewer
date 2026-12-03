@@ -29,11 +29,12 @@ const diagnosticMaxImageBytes = 128 << 10
 var ErrCheckBusy = errors.New("Проверка VPN уже выполняется. Дождитесь её завершения")
 
 type VPNCheckStep struct {
-	ID         string           `json:"id"`
-	Status     string           `json:"status"`
-	Message    string           `json:"message"`
-	DurationMS int64            `json:"duration_ms"`
-	TLS        *TLSCheckTraffic `json:"tls,omitempty"`
+	ID         string              `json:"id"`
+	Status     string              `json:"status"`
+	Message    string              `json:"message"`
+	DurationMS int64               `json:"duration_ms"`
+	TLS        *TLSCheckTraffic    `json:"tls,omitempty"`
+	Comparison *TLSCheckComparison `json:"tls_comparison,omitempty"`
 }
 
 type WireGuardDiagnostics struct {
@@ -156,7 +157,7 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	}
 	pass(0, started, "Адрес сервера постеров получен через DNS внутри VPN")
 	started = time.Now()
-	conn, err := dialDiagnosticAddresses(connectionCtx, tunnel, addresses)
+	conn, destination, err := dialDiagnosticAddresses(connectionCtx, tunnel, addresses)
 	if err != nil {
 		fail(1, started, err)
 		return result, nil
@@ -169,17 +170,64 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	defer cancelTLS()
 	started = time.Now()
 	setDiagnosticDeadline(conn, tlsCtx)
-	traffic := &diagnosticTLSConn{Conn: conn}
-	secured := tls.Client(traffic, &tls.Config{ServerName: diagnosticHost, RootCAs: options.roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
-	if err := secured.HandshakeContext(tlsCtx); err != nil {
-		fail(2, started, err)
-		result.Steps[2].TLS = traffic.snapshot(false)
+	secured, traffic, _, tlsErr := diagnosticHandshake(tlsCtx, conn, options.roots, false)
+	usedFragmentation := false
+	if tlsErr != nil {
+		fail(2, started, tlsErr)
+		result.Steps[2].TLS = traffic
 		result.Steps[2].Message += result.Steps[2].TLS.description()
 		result.Message = "Проверка VPN не пройдена: " + result.Steps[2].Message
-		return result, nil
+		// Only a silent timed-out handshake is eligible. Retry the SAME CDN IP
+		// with the same TLS settings; only plaintext ClientHello record framing
+		// changes. A certificate error never triggers this comparison.
+		if !eligibleTLSComparison(ctx, tlsErr, traffic) {
+			return result, nil
+		}
+		cancelTLS()
+		_ = conn.Close()
+		comparison := &TLSCheckComparison{Status: "error"}
+		result.Steps[2].Comparison = comparison
+		comparisonStarted := time.Now()
+		retryCtx, cancelRetry := context.WithTimeout(ctx, 3*time.Second)
+		retryConn, retryErr := tunnel.DialContext(retryCtx, "tcp", destination)
+		cancelRetry()
+		if retryErr != nil {
+			comparison.Message = "Не удалось повторно подключиться к тому же серверу для сравнения TLS"
+		} else {
+			defer retryConn.Close()
+			stopRetryClose := context.AfterFunc(ctx, func() { _ = retryConn.Close() })
+			defer stopRetryClose()
+			fragmentCtx, cancelFragment := context.WithTimeout(ctx, min(options.tls, 7*time.Second))
+			var applied bool
+			secured, comparison.Traffic, applied, retryErr = diagnosticHandshake(fragmentCtx, retryConn, options.roots, true)
+			cancelFragment()
+			comparison.Fragmented = applied
+			if retryErr != nil {
+				comparison.Message = "TLS с разбиением первого сообщения: " + diagnosticError("tls", retryErr)
+				var retryTimeout net.Error
+				if errors.Is(retryErr, context.DeadlineExceeded) || errors.As(retryErr, &retryTimeout) && retryTimeout.Timeout() {
+					comparison.Message = "TLS с разбиением первого сообщения не завершилось за время сравнения (до 7 секунд)"
+				}
+				comparison.Message += comparison.Traffic.description()
+			} else if !applied {
+				comparison.Status = "skipped"
+				comparison.Message = "Формат первого сообщения TLS не подходит для сравнения с разбиением"
+			} else {
+				comparison.Status = "ok"
+				comparison.Message = fmt.Sprintf("С разбиением первого сообщения TLS соединение установлено, сертификат проверен; параметры шифрования сохранены. Передано %d Б, получено %d Б", comparison.Traffic.SentBytes, comparison.Traffic.ReceivedBytes)
+				usedFragmentation = true
+			}
+		}
+		comparison.DurationMS = time.Since(comparisonStarted).Milliseconds()
+		result.Steps[2].Message += " Сравнение: " + comparison.Message + "."
+		result.Message = "Обычное TLS-соединение не прошло. " + comparison.Message
+		if !usedFragmentation {
+			return result, nil
+		}
+	} else {
+		pass(2, started, "Защищённое TLS-соединение установлено, сертификат сервера проверен")
+		result.Steps[2].TLS = traffic
 	}
-	pass(2, started, "Защищённое TLS-соединение установлено, сертификат сервера проверен")
-	result.Steps[2].TLS = traffic.snapshot(true)
 	httpCtx, cancelHTTP := context.WithTimeout(ctx, min(options.http, 8*time.Second))
 	defer cancelHTTP()
 	started = time.Now()
@@ -224,6 +272,10 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		return result, nil
 	}
 	pass(3, started, "Тестовый постер полностью получен через VPN")
+	if usedFragmentation {
+		result.Message = "Тестовый постер получен только с разбиением первого TLS-сообщения. Обычное подключение не работает; сравнение не меняет настройки загрузки постеров"
+		return result, nil
+	}
 	result.OK = true
 	result.Message = "VPN получил тестовый постер. Настройка POSTER_PROXY_URL в сервисе каталога этой проверкой не проверяется"
 	return result, nil
@@ -238,11 +290,11 @@ func setDiagnosticDeadline(conn net.Conn, ctx context.Context) {
 // Preserve netstack's DNS order and sequential dialing, including IPv6-first
 // and its two-second minimum address slice. Reusing resolved answers avoids a
 // second DNS lookup consuming the production CONNECT budget twice.
-func dialDiagnosticAddresses(ctx context.Context, tunnel networkTunnel, addresses []string) (net.Conn, error) {
+func dialDiagnosticAddresses(ctx context.Context, tunnel networkTunnel, addresses []string) (net.Conn, string, error) {
 	var firstErr error
 	for i, address := range addresses {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		ip, err := netip.ParseAddr(address)
 		if err != nil {
@@ -251,17 +303,18 @@ func dialDiagnosticAddresses(ctx context.Context, tunnel networkTunnel, addresse
 		deadline, _ := ctx.Deadline()
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, context.DeadlineExceeded
+			return nil, "", context.DeadlineExceeded
 		}
 		slice := remaining / time.Duration(len(addresses)-i)
 		if slice < 2*time.Second {
 			slice = min(remaining, 2*time.Second)
 		}
 		attempt, cancel := context.WithTimeout(ctx, slice)
-		conn, err := tunnel.DialContext(attempt, "tcp", net.JoinHostPort(ip.String(), "443"))
+		destination := net.JoinHostPort(ip.String(), "443")
+		conn, err := tunnel.DialContext(attempt, "tcp", destination)
 		cancel()
 		if err == nil {
-			return conn, nil
+			return conn, destination, nil
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -270,7 +323,7 @@ func dialDiagnosticAddresses(ctx context.Context, tunnel networkTunnel, addresse
 	if firstErr == nil {
 		firstErr = errDiagnosticDNS
 	}
-	return nil, firstErr
+	return nil, "", firstErr
 }
 
 func (w *wireTunnel) WireGuardDiagnostics() WireGuardDiagnostics {
