@@ -22,15 +22,43 @@ type diagnosticBufferedConn struct {
 
 func (c *diagnosticBufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
+type observedComparisonConn struct {
+	net.Conn
+	beforeWrite func()
+	onClose     func()
+	closeOnce   sync.Once
+}
+
+func (c *observedComparisonConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && c.beforeWrite != nil {
+		c.beforeWrite()
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *observedComparisonConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
 func TestTLSComparisonPinsOriginAndDoesNotReportProductionHealthy(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		t.Run(map[bool]string{false: "silent", true: "partial"}[partial], func(t *testing.T) {
-			testTLSComparisonPinnedOrigin(t, partial)
+			testTLSComparisonPinnedOrigin(t, partial, false)
 		})
 	}
 }
 
-func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
+func TestTLSComparisonPreparesTCPBeforeClientHelloAndHandshakesOverlap(t *testing.T) {
+	testTLSComparisonPinnedOrigin(t, false, true)
+}
+
+func testTLSComparisonPinnedOrigin(t *testing.T, partial, requireConcurrent bool) {
 	t.Helper()
 	certificate, roots := diagnosticTestCertificate(t)
 	poster := diagnosticPNG(t)
@@ -40,14 +68,21 @@ func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
 	}
 	defer listener.Close()
 	done := make(chan struct{})
+	primaryHelloSeen := make(chan struct{})
+	var firstHelloSent, primaryClosed, comparisonWhilePrimaryPending atomic.Bool
+	var connectionsClosed atomic.Int32
 	go func() {
 		defer close(done)
+		var handlers sync.WaitGroup
+		defer handlers.Wait()
 		for i := 0; i < 2; i++ {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			func() {
+			handlers.Add(1)
+			go func(conn net.Conn) {
+				defer handlers.Done()
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 				reader := bufio.NewReader(conn)
@@ -56,14 +91,30 @@ func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
 					return
 				}
 				if int(header[3])<<8|int(header[4]) > diagnosticTLSFragmentPayload {
+					close(primaryHelloSeen)
 					if partial {
 						_, _ = conn.Write([]byte{22, 3, 3})
 					}
 					_, _ = io.Copy(io.Discard, reader)
 					return
 				}
+				if requireConcurrent {
+					select {
+					case <-primaryHelloSeen:
+					case <-time.After(time.Second):
+						t.Error("comparison ran without an ordinary ClientHello")
+						return
+					}
+				}
 				secured := tls.Server(&diagnosticBufferedConn{Conn: conn, reader: reader}, &tls.Config{
 					Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12,
+					GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+						comparisonWhilePrimaryPending.Store(!primaryClosed.Load())
+						if hello.ServerName != diagnosticHost || len(hello.SupportedProtos) != 1 || hello.SupportedProtos[0] != "http/1.1" {
+							t.Error("comparison changed SNI or ALPN")
+						}
+						return nil, nil
+					},
 				})
 				if err := secured.Handshake(); err != nil {
 					t.Errorf("fragmented TLS rejected: %v", err)
@@ -78,12 +129,16 @@ func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
 				if secured.ConnectionState().ServerName != diagnosticHost || request.Host != diagnosticHost || request.URL.Path != diagnosticImagePath {
 					t.Error("TLS comparison changed fixed origin/SNI/path")
 				}
+				if secured.ConnectionState().CurveID != tls.X25519MLKEM768 {
+					t.Error("comparison changed the default post-quantum key exchange")
+				}
 				_, _ = fmt.Fprintf(secured, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(poster))
 				_, _ = secured.Write(poster)
-			}()
+			}(conn)
 		}
 	}()
 	var lookupCalls atomic.Int32
+	var dialCalls atomic.Int32
 	var mu sync.Mutex
 	var destinations []string
 	tunnel := &diagnosticTestTunnel{
@@ -93,16 +148,36 @@ func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
 			return []string{"203.0.113.19"}, nil
 		},
 		dial: func(ctx context.Context, network, destination string) (net.Conn, error) {
+			call := dialCalls.Add(1)
+			if call == 2 && firstHelloSent.Load() {
+				t.Error("comparison TCP was opened only after the ordinary ClientHello")
+			}
 			mu.Lock()
 			destinations = append(destinations, destination)
 			mu.Unlock()
-			return (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+			observed := &observedComparisonConn{Conn: conn, onClose: func() {
+				connectionsClosed.Add(1)
+				if call == 1 {
+					primaryClosed.Store(true)
+				}
+			}}
+			if call == 1 {
+				observed.beforeWrite = func() { firstHelloSent.Store(true) }
+			}
+			return observed, nil
 		},
 	}
 	m := newDiagnosticTestManager(t, tunnel)
 	options := defaultDiagnosticOptions()
 	options.roots = roots
 	options.tls = 100 * time.Millisecond
+	if requireConcurrent {
+		options.tls = 500 * time.Millisecond
+	}
 	result, err := m.check(context.Background(), options)
 	if err != nil || result.OK {
 		t.Fatalf("comparison claimed ordinary posters healthy: %v", err)
@@ -114,6 +189,12 @@ func testTLSComparisonPinnedOrigin(t *testing.T, partial bool) {
 	comparison := result.Steps[2].Comparison
 	if comparison == nil || comparison.Status != "ok" || !comparison.Fragmented || comparison.Traffic == nil || comparison.Traffic.Phase != "complete" || comparison.Traffic.ReceivedBytes <= 0 {
 		t.Fatalf("missing successful comparison: %#v", comparison)
+	}
+	if requireConcurrent && !comparisonWhilePrimaryPending.Load() {
+		t.Fatal("comparison TLS waited for the ordinary handshake to finish")
+	}
+	if connectionsClosed.Load() != 2 {
+		t.Fatal("comparison left an ordinary or speculative connection open")
 	}
 	if !strings.Contains(result.Message, "только с разбиением") {
 		t.Fatal("ordinary failure was concealed")
@@ -141,27 +222,41 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 	defer listener.Close()
 	done := make(chan struct{})
 	helloSeen := make(chan struct{})
+	var helloOnce sync.Once
 	go func() {
 		defer close(done)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		var handlers sync.WaitGroup
+		defer handlers.Wait()
+		for range 2 {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			handlers.Add(1)
+			go func(conn net.Conn) {
+				defer handlers.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				buffer := make([]byte, 4096)
+				if _, err := conn.Read(buffer); err != nil {
+					return
+				}
+				helloOnce.Do(func() { close(helloSeen) })
+				_, _ = io.Copy(io.Discard, conn)
+			}(conn)
 		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(time.Second))
-		buffer := make([]byte, 4096)
-		if _, err := conn.Read(buffer); err != nil {
-			return
-		}
-		close(helloSeen)
-		_, _ = io.Copy(io.Discard, conn)
 	}()
 	var dials atomic.Int32
+	var closed atomic.Int32
 	tunnel := &diagnosticTestTunnel{
 		lookup: func(context.Context, string) ([]string, error) { return []string{"203.0.113.19"}, nil },
 		dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			dials.Add(1)
-			return (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+			return &observedComparisonConn{Conn: conn, onClose: func() { closed.Add(1) }}, nil
 		},
 	}
 	m := newDiagnosticTestManager(t, tunnel)
@@ -174,6 +269,9 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("TLS did not start before cancellation")
 	}
+	if dials.Load() != 2 {
+		t.Fatalf("both TCP connections must be prepared before either ClientHello: dials=%d", dials.Load())
+	}
 	cancel()
 	var result VPNCheckResult
 	select {
@@ -181,7 +279,7 @@ func TestTLSComparisonDoesNotRetryAfterOverallCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not stop TLS")
 	}
-	if result.OK || result.Steps[2].Comparison != nil || dials.Load() != 1 {
+	if result.OK || result.Steps[2].Comparison != nil || dials.Load() != 2 || closed.Load() != 2 {
 		t.Fatalf("cancelled diagnostic started an extra connection: dials=%d", dials.Load())
 	}
 	select {

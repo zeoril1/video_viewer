@@ -185,10 +185,11 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	pass(1, started, "TCP-соединение с сервером постеров установлено через VPN")
+	comparisonResult, closeComparison := startTLSComparison(ctx, tunnel, destination, options)
+	defer closeComparison()
 	tlsCtx, cancelTLS := context.WithTimeout(ctx, min(options.tls, 10*time.Second))
 	defer cancelTLS()
 	started = time.Now()
-	setDiagnosticDeadline(conn, tlsCtx)
 	secured, traffic, _, tlsErr := diagnosticHandshake(tlsCtx, conn, options.roots, false)
 	usedFragmentation := false
 	if tlsErr != nil {
@@ -196,54 +197,27 @@ func (m *Manager) check(parent context.Context, options diagnosticOptions) (resu
 		result.Steps[2].TLS = traffic
 		result.Steps[2].Message += result.Steps[2].TLS.description()
 		result.Message = "Проверка VPN не пройдена: " + result.Steps[2].Message
-		// A timed-out handshake (including a partial response) is eligible. Retry the SAME CDN IP
-		// with the same TLS settings; only plaintext ClientHello record framing
-		// changes. A certificate error never triggers this comparison.
+		// Show the comparison for network timeouts only. A successful parallel
+		// handshake can never hide the primary connection's certificate error.
 		if !eligibleTLSComparison(ctx, tlsErr, traffic) {
 			return result, nil
 		}
 		cancelTLS()
 		_ = conn.Close()
-		comparison := &TLSCheckComparison{Status: "error"}
+		alternate := <-comparisonResult
+		comparison := alternate.check
 		result.Steps[2].Comparison = comparison
-		comparisonStarted := time.Now()
-		retryCtx, cancelRetry := context.WithTimeout(ctx, 3*time.Second)
-		retryConn, retryErr := tunnel.DialContext(retryCtx, "tcp", destination)
-		cancelRetry()
-		if retryErr != nil {
-			comparison.Message = "Не удалось повторно подключиться к тому же серверу для сравнения TLS"
-		} else {
-			defer retryConn.Close()
-			stopRetryClose := context.AfterFunc(ctx, func() { _ = retryConn.Close() })
-			defer stopRetryClose()
-			fragmentCtx, cancelFragment := context.WithTimeout(ctx, min(options.tls, 7*time.Second))
-			var applied bool
-			secured, comparison.Traffic, applied, retryErr = diagnosticHandshake(fragmentCtx, retryConn, options.roots, true)
-			cancelFragment()
-			comparison.Fragmented = applied
-			if retryErr != nil {
-				comparison.Message = "TLS с разбиением первого сообщения: " + diagnosticError("tls", retryErr)
-				var retryTimeout net.Error
-				if errors.Is(retryErr, context.DeadlineExceeded) || errors.As(retryErr, &retryTimeout) && retryTimeout.Timeout() {
-					comparison.Message = "TLS с разбиением первого сообщения не завершилось за время сравнения (до 7 секунд)"
-				}
-				comparison.Message += comparison.Traffic.description()
-			} else if !applied {
-				comparison.Status = "skipped"
-				comparison.Message = "Формат первого сообщения TLS не подходит для сравнения с разбиением"
-			} else {
-				comparison.Status = "ok"
-				comparison.Message = fmt.Sprintf("С разбиением первого сообщения TLS соединение установлено, сертификат проверен; параметры шифрования сохранены. Передано %d Б, получено %d Б", comparison.Traffic.SentBytes, comparison.Traffic.ReceivedBytes)
-				usedFragmentation = true
-			}
-		}
-		comparison.DurationMS = time.Since(comparisonStarted).Milliseconds()
 		result.Steps[2].Message += " Сравнение: " + comparison.Message + "."
 		result.Message = "Обычное TLS-соединение не прошло. " + comparison.Message
-		if !usedFragmentation {
+		if comparison.Status != "ok" {
 			return result, nil
 		}
+		secured = alternate.connection
+		stopAlternateClose := context.AfterFunc(ctx, func() { _ = alternate.connection.NetConn().Close() })
+		defer stopAlternateClose()
+		usedFragmentation = true
 	} else {
+		closeComparison()
 		pass(2, started, "Защищённое TLS-соединение установлено, сертификат сервера проверен")
 		result.Steps[2].TLS = traffic
 	}
